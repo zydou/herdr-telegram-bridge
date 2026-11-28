@@ -4,7 +4,7 @@
 
 ## 架构
 
-一个把 agent pane（Claude Code）的会话过程流到 Telegram 的 herdr 插件——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道；没有任何 Telegram → herdr 的通路：bot 对手机而言是一个只发不收的账号。 herdr 的角色只有两个：`herdr agent list` 发现 pane 与定位 transcript，`[[startup]]` 钩子拉起守护进程。 本插件不消费 herdr 的状态事件（`pane.agent_status_changed`）——完成就是流里最后一条 text，卡住就是流里最后一条 AskUserQuestion / ExitPlanMode 工具调用。
+一个把**本机全部 Claude Code 会话**流到 Telegram 的守护进程——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道；没有任何 Telegram → 本机的通路：bot 对手机而言是一个只发不收的账号。守护进程直接扫 `~/.claude/projects/*/*.jsonl`，**不调用 herdr CLI**——在被写的 transcript 就是活会话，文件本身就是 pane 列表；herdr 的角色只剩一个：作为插件宿主，`[[startup]]` 钩子拉起守护进程、菜单动作转发子命令。完成就是流里最后一条 text，卡住就是流里最后一条 AskUserQuestion / ExitPlanMode 工具调用。
 
 插件本体是一个 Rust 单文件二进制 `htb`（`cargo build --release` 后用户放 PATH，无 `[[build]]` 段），加一个中继 Worker：
 
@@ -17,7 +17,7 @@
 - **`src/`** —— 模块导入方向无环：
 
   ```text
-  config, logging, lock → render(footer) → resolve, tailer → herdr, telegram → spawn, feed → main
+  config, logging, lock → tailer → render(footer) → telegram → spawn, feed → main
   ```
 
   | 模块          | 职责 |
@@ -27,13 +27,11 @@
   | `logging.rs`  | JSONL 行 → stderr + flush；RFC3339 毫秒时间戳手写（Hinnant civil 算法），无 time 依赖 |
   | `lock.rs`     | `File::try_lock` flock 单例 + pid 读写；`stop_cli` 以**锁释放为唯一判据**（kill 后轮询 try_lock，10s 超时报拒绝） |
   | `spawn.rs`    | `ensure`：`current_exe` spawn 守护进程，stderr append 接管到 `<state>/log.jsonl`（接管前超 10MB truncate） |
-  | `herdr.rs`    | `herdr agent list` 子进程（stdout 管道读线程防死锁 + 30s 超时 kill）；错误以返回值呈现——herdr 失败时退出码为 0、错误在 stdout 的 `{"error":{...}}` 里 |
-  | `resolve.rs`  | transcript 定位（纯同步）：id glob → cwd 编码 store 兜底 → mtime → `last_reply_at` 新鲜度评分（300s 窗）；`Agent`/`AgentSession` serde 类型也在这 |
-  | `tailer.rs`   | 内存游标 `HashMap<PathBuf, u64>`：EOF 起、完整行、`min(offset,size)` **写回**（截断自愈） |
-  | `render.rs`   | Row/Block serde 建模 + 分类/合并/截断 → `Vec<Outbound>`；`Target`/`Usage`/`Kind` 定义处 |
+  | `tailer.rs`   | 内存游标 `HashMap<PathBuf, u64>`：EOF 起、完整行、`min(offset,size)` **写回**（截断自愈）；scan 即 stat——每轮对每个文件一次 metadata，只有真变大的才打开 |
+  | `render.rs`   | Row/Block serde 建模 + 分类/合并/截断 → `Vec<Outbound>`；`Target{session,title,folder}`/`Usage`/`Kind` 定义处；`chunk_meta` 从行里抽 title（ai-title/agent-name）与 cwd、`backscan_title` 在 EOF 游标后一次性回收标题 |
   | `footer.rs`   | footer 模板渲染：零值藏段（label 只在本段字面里找，不碰已发射文本）、token K 化、空行消失、【】清空 |
   | `telegram.rs` | ureq POST + 重试分类 + redact + `send_text`/`send_rich`/`split_text`；`classify()` 泛型注入 transport 与 sleep 供测试 |
-  | `feed.rs`     | 守护进程主循环：门禁 → listing 缓存/stale → resolve/tail/render → 按 pane 分桶 `thread::scope` 并发发送；rich 失败降级 plain |
+  | `feed.rs`     | 守护进程主循环：门禁 → 扫 `~/.claude/projects/*/*.jsonl` → tail/meta/render → 按 session 分桶 `thread::scope` 并发发送；rich 失败降级 plain |
 
 - **`tests/lock_integration.rs`** —— 子进程级（`CARGO_BIN_EXE_htb`）：第二实例退出、stop 的 flock 判据、拒绝路径（pid 篡改后 10s 超时报非零）。
 
@@ -57,11 +55,11 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 ## 工作原理
 
-### 过程详情（render.rs + feed.rs，仅 Claude Code）：唯一的推送管线
+### 过程详情（render.rs + feed.rs）：唯一的推送管线
 
-把 transcript 当日志 tail——字节偏移游标存内存（`tailer::Tails`），**键是 transcript 路径**，只消费完整行；首次 attach 或 session 轮换一律从 EOF 起，绝不回放历史。
+把 transcript 当日志 tail——字节偏移游标存内存（`tailer::Tails`），**键是 transcript 路径**，只消费完整行；首次 attach 一律从 EOF 起，绝不回放历史。每个文件独立游标天然去重——同一路径一轮只 tail 一次，不存在重复发送。
 
-键是路径而不是 pane：`session_file()` 会让多个 pane 解析到同一个文件（compaction 后父会话与后继并存），路径计键天然去重——同一路径一轮只 tail 一次，第一个到达的 pane 拥有该批消息的 footer。
+会话的元数据也从行里来：`ai-title`/`agent-name` 行带会话标题（Claude Code 反复写，取最新），每条内容行带 `cwd`。`chunk_meta` 逐行提取这两样；EOF 挂载时已写在游标之后的标题由 `backscan_title` 一次性回扫尾部 2MB 找回（**惰性**：只在文件第一次真正产出内容时才扫，死文件永不付费；空结果也记下，防止每块都重扫）。
 
 **serde 把 transcript 过滤规则编码成类型保证**：`#[serde(tag = "type")] enum Row` 只认顶层 `"type": "assistant"`——`api-request-blob`（Claude Code 为校验 prompt cache 而哈希的整轮请求，把 thinking/text/tool_use 原样重放在 role "assistant" 下且无 timestamp/usage/uuid）落入 `#[serde(other)] Ignored`，重放防御不依赖运行时检查；`enum Block` 同理吃掉 tool_result（永不发送）。**注意 serde tag 匹配区分大小写**：变体必须 `rename` 成小写 `"assistant"`，且 `#[serde(tag="type")]` 属性本身别漏写——漏了就退化成外部标签表示，整行解析失败返回 None（测试全空，症状是「什么都没推」）。每条 thinking/text 独立成条（thinking 截断 RICH-500），tool_use → 名字+JSON 围栏（参数全文、缩进排版、preserve_order 保序，超长由发送端 `split_text` 分条，绝不静默截断）且相邻合并至 RICH-300。 `AskUserQuestion` / `ExitPlanMode` 没有 特例——它们作为普通 tool_use 流出去。
 
@@ -69,32 +67,28 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 ### 守护进程主循环（feed.rs）
 
-单线程采集循环，每 1s 一轮（`POLL_SECONDS`）——每轮现读配置 → listing 过期（≥1s）就刷一次 `herdr agent list`（**刷新失败静默**：继续用冻结列表扫，不写日志——1s 节奏下掉线每秒一行 JSONL 是纯磁盘损耗，掉线去 herdr 自身查，恢复自动）→ 逐 pane resolve/tail/render → 按 pane 分桶 `thread::scope` 并发发送（**组内串行保序**=Telegram 到达顺序即阅读顺序，**组间并行**=一条慢 lane 不拖垮别的 pane——每条消息 RTT 几百毫秒，串行发送在多个活跃会话下会超周期；sleep `saturating_sub` 归零即下轮立即开跑，1s 是节奏下限不是死线）。1s 节奏**零磁盘写**：游标全在内存、无状态文件，唯一持续写是发送日志（内容驱动）；resolve 重评分读经 **mtime 门控缓存**（`Resolver.scores`，`path → (mtime, 评分)`）——文件没变评分不可能变，未变文件只付一次 stat，稳态下每轮只重扫真正在被写的 transcript（~2MB × 活跃 pane 数，全页缓存读）。缓存以 store 里的 session 文件数为界、永不淘汰（几百条目封顶）；**给评分加绕过缓存的新数据源时，记得 mtime 必须同步变**，否则缓存会把旧评分供到底。相邻 tool_use 合并窗口=1 个周期，1s 下工具密集回合的独立消息数比 5s 时多。配置分两级：**load 失败（文件读不了、TOML 语法坏、chat_id/topic_id 形状不合）记日志后 daemon 直接退出**——输错配置是操作者错误，空转的 daemon 在 `htb status` 里和正常工作的一模一样；缺 relay 或 `agent_details` 为空只是「没配好/没人订阅」，按普通节奏空转。没有探活请求：每个发送都现读配置独立成调用，中继宕机时只有真实待发消息才产生重试。
+单线程采集循环，每 1s 一轮（`POLL_SECONDS`）——每轮现读配置 → 扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat 走 inode 缓存，762 个文件现存量下 ~0.1% 单核；真被写的才打开读增量）→ `chunk_meta` 抽标题/cwd → render → 按 **session** 分桶 `thread::scope` 并发发送（**组内串行保序**=Telegram 到达顺序即阅读顺序，**组间并行**=一条慢 lane 不拖垮别的会话——每条消息 RTT 几百毫秒，串行发送在多个活跃会话下会超周期；sleep `saturating_sub` 归零即下轮立即开跑，1s 是节奏下限不是死线）。1s 节奏**零磁盘写**：游标全在内存、无状态文件，唯一持续写是发送日志（内容驱动）；scan/增量读全页缓存。相邻 tool_use 合并窗口=1 个周期，1s 下工具密集回合的独立消息数比 5s 时多。配置分两级：**load 失败（文件读不了、TOML 语法坏、chat_id/topic_id 形状不合）记日志后 daemon 直接退出**——输错配置是操作者错误，空转的 daemon 在 `htb status` 里和正常工作的一模一样；缺 relay 或 `agent_details` 为空只是「没配好/没人订阅」，按普通节奏空转。没有探活请求：每个发送都现读配置独立成调用，中继宕机时只有真实待发消息才产生重试。
 
 ### 发送（telegram.rs）
 
 `classify()` 的分支顺序是锁死的语义（测试逐条锁定）：传输错误与 5xx → 重试（退避 1+attempt 秒）；**429 独立分支且排在 ok:false 快败之前**——429 的响应体带 ok:false，先撞快败分支就永远到不了限流等待，一秒一轮硬打 Telegram、永远出不了限流窗；4xx 快败；200 无 `result` 快败（Telegram 已受理，重试即重复发送）。429 睡满 `parameters.retry_after` +1 秒再试。每 attempt 整体 `timeout_global` 40s（覆盖 DNS 解析——getaddrinfo 挂死这类阶段级超时盖不住的挂点也在它的兜底范围内）。UA 设 `htb`（CF 1010 封 well-known 客户端签名）。`redact()` 把错误文本里的 relay key 抹成 `<relay-key>` 再落日志。代理支持 HTTP（CONNECT 隧道）与 SOCKS5（`socks-proxy` feature），解析位置遵循 scheme 语义（对齐 curl，不做任何额外转换）：`socks5://` 本地解析目标主机名、`socks5h://` 交给代理解析——本地解析这条路在本机网络下往往正是要绕开的那条，选 `socks5h://`。
 
-### transcript 定位（resolve.rs）
-
-读 Claude Code 自己的 session jsonl（`~/.claude/projects/`），由 herdr 上报的 session id 定位。 herdr 的 id 会失效（compaction/resume 轮换文件而 herdr 不更新 id，旧文件 mtime 还活着但最后真实回复冻结）——候选按「最后一条 assistant 文本的时间」评分（`last_reply_at` 读尾部 2MB 倒序找；`api-request-blob` 无 timestamp 且 type 不合，天然不计数），5 分钟内有发言才算新鲜，否则回退 mtime 最新的 id 匹配文件；ref 缺失时按 cwd 编码的 store 目录兜底（**编码 = 非字母数字字符（按码点）替换成 '-'**）。插件 claude-only：`agent != "claude"` 的 pane 在主循环即被跳过。
-
 ## 命令
 
 ```sh
 cargo build --release             # 编译后放 ~/bin（用户手动）
-cargo test                        # 68 单测 + 2 子进程集成测试
+cargo test                        # 61 单测 + 2 子进程集成测试
 cargo clippy --all-targets        # 零警告
 
 htb ensure|daemon|stop|restart|status|test
 
-herdr plugin action invoke htb.test        # 经 herdr 的同一批入口
+herdr plugin action invoke htb.test        # 经 herdr 的同一批入口（仅菜单转发，守护进程不调 herdr）
 herdr plugin logs --plugin htb             # herdr 侧命令执行日志（不是 log.jsonl）
 ```
 
 调试：
 
-- 日志是插件状态目录的 `log.jsonl`（每行一个 JSON 对象：`ts` / `msg` 必有，发送类记录再带 `content` / `pane` / `agent` / `source`），超 10MB 在 `ensure` 接管前截断。
+- 日志是插件状态目录的 `log.jsonl`（每行一个 JSON 对象：`ts` / `msg` 必有，发送类记录再带 `content` / `session` / `title` / `source`），超 10MB 在 `ensure` 接管前截断。
 - 手动前台跑：`HERDR_PLUGIN_STATE_DIR=… HERDR_PLUGIN_CONFIG_DIR=… htb daemon`（env 不设则回退 XDG 布局，与生产共享同一份状态）。
 
 ## 配置
@@ -125,7 +119,7 @@ cp config.example.toml "$(herdr plugin config-dir htb)/config.toml"
 ## Rust 惯例
 
 - MSRV 1.89（`File::try_lock`）；edition 2024。
-- 外部 API（herdr CLI、Telegram）的错误以**返回值**呈现——`herdr::agent_list` 返回 `Result<Vec<Agent>, String>`，`telegram::call` 返回 `Result<Value, String>`。调用方检查并优雅降级，不向上传播。
+- 外部 API（Telegram）的错误以**返回值**呈现——`telegram::call` 返回 `Result<Value, String>`。调用方检查并优雅降级，不向上传播。
 - 测试注入用泛型闭包（`classify` 的 post/sleep），不引入 mock 框架。
 - 竞态相关的注释紧贴逻辑；改游标推进顺序、label 切割、重试分支顺序的任何一行之前，先读懂对应注释里的为什么。
 

@@ -21,13 +21,14 @@ enum Part<'a> {
     Token(&'a str),
 }
 
-/// Render the footer for one outbound message.
+/// Render the footer for one outbound message. An empty title falls back to
+/// the session id, and an empty folder does the same — an unnamed stream
+/// stays identifiable on the phone.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     cfg: &Config,
     target: &Target,
     emoji: &str,
-    title: &str,
     cwd: &str,
     usage: Option<&Usage>,
 ) -> String {
@@ -36,19 +37,19 @@ pub fn render(
     fields.insert(
         "folder",
         if target.folder.is_empty() {
-            target.pane.clone()
+            target.session.clone()
         } else {
             target.folder.clone()
         },
     );
-    fields.insert("pane", target.pane.clone());
+    fields.insert("session", target.session.clone());
     fields.insert("cwd", cwd.to_string());
     fields.insert(
         "title",
-        if title.is_empty() {
-            target.pane.clone()
+        if target.title.is_empty() {
+            target.session.clone()
         } else {
-            title.to_string()
+            target.title.clone()
         },
     );
     fields.insert("device", cfg.device.clone());
@@ -219,9 +220,16 @@ mod tests {
 
     fn target() -> Target {
         Target {
-            pane: "w1:p1".into(),
-            agent: "claude".into(),
+            session: "1ee28e8d".into(),
+            title: String::new(),
             folder: "~/proj".into(),
+        }
+    }
+
+    fn titled(title: &str) -> Target {
+        Target {
+            title: title.into(),
+            ..target()
         }
     }
 
@@ -243,9 +251,8 @@ mod tests {
         assert_eq!(
             render(
                 &f,
-                &target(),
+                &titled("fix bug"),
                 "✅",
-                "fix bug",
                 "",
                 Some(&usage(1400, 25000, 345))
             ),
@@ -254,23 +261,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_title_falls_back_to_pane() {
+    fn empty_title_falls_back_to_session() {
         let f = default_footer();
         assert_eq!(
-            render(&f, &target(), "💭", "", "", None),
-            "💭【w1:p1】\n🖥testbox 📁~/proj"
+            render(&f, &target(), "💭", "", None),
+            "💭【1ee28e8d】\n🖥testbox 📁~/proj"
         );
     }
 
     #[test]
-    fn empty_folder_falls_back_to_pane() {
+    fn empty_folder_falls_back_to_session() {
         let t = Target {
             folder: String::new(),
             ..target()
         };
         assert_eq!(
-            render(&default_footer(), &t, "💭", "", "", None),
-            "💭【w1:p1】\n🖥testbox 📁w1:p1"
+            render(&default_footer(), &t, "💭", "", None),
+            "💭【1ee28e8d】\n🖥testbox 📁1ee28e8d"
         );
     }
 
@@ -278,12 +285,12 @@ mod tests {
     fn custom_single_line_template() {
         let f = cfg("{emoji} {device} • {folder} • {title}");
         assert_eq!(
-            render(&f, &target(), "💭", "fix bug", "", None),
+            render(&f, &titled("fix bug"), "💭", "", None),
             "💭 testbox • ~/proj • fix bug"
         );
         assert_eq!(
-            render(&f, &target(), "✅", "", "", None),
-            "✅ testbox • ~/proj • w1:p1"
+            render(&f, &target(), "✅", "", None),
+            "✅ testbox • ~/proj • 1ee28e8d"
         );
     }
 
@@ -291,23 +298,23 @@ mod tests {
     fn multiline_template_drops_empty_lines_and_unknown_fields() {
         let f = cfg("{emoji} {nope} · {folder}\n{title}\n{cwd}");
         assert_eq!(
-            render(&f, &target(), "✅", "", "/home/d/proj deep", None),
-            "✅ · ~/proj\nw1:p1\n/home/d/proj deep"
+            render(&f, &target(), "✅", "/home/d/proj deep", None),
+            "✅ · ~/proj\n1ee28e8d\n/home/d/proj deep"
         );
     }
 
     #[test]
     fn unknown_field_renders_empty() {
         let f = cfg("{emoji} {nope} · {folder}");
-        assert_eq!(render(&f, &target(), "✅", "", "", None), "✅ · ~/proj");
+        assert_eq!(render(&f, &target(), "✅", "", None), "✅ · ~/proj");
     }
 
     #[test]
     fn zero_token_hides_label_and_separator() {
         let f = default_footer();
         assert_eq!(
-            render(&f, &target(), "💭", "", "", Some(&usage(1400, 0, 345))),
-            "💭【w1:p1】\n🖥testbox 📁~/proj\n⬆️1.4K ⬇️345"
+            render(&f, &target(), "💭", "", Some(&usage(1400, 0, 345))),
+            "💭【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️1.4K ⬇️345"
         );
     }
 
@@ -315,7 +322,7 @@ mod tests {
     fn first_token_zero_strips_leading_separator() {
         let f = default_footer();
         assert_eq!(
-            render(&f, &target(), "✅", "t", "", Some(&usage(0, 999, 1))),
+            render(&f, &titled("t"), "✅", "", Some(&usage(0, 999, 1))),
             "✅【t】\n🖥testbox 📁~/proj\n⚡️999 ⬇️1"
         );
     }
@@ -324,16 +331,16 @@ mod tests {
     fn last_token_zero_strips_trailing_separator() {
         let f = default_footer();
         assert_eq!(
-            render(&f, &target(), "💭", "", "", Some(&usage(1400, 25000, 0))),
-            "💭【w1:p1】\n🖥testbox 📁~/proj\n⬆️1.4K ⚡️25K"
+            render(&f, &target(), "💭", "", Some(&usage(1400, 25000, 0))),
+            "💭【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️1.4K ⚡️25K"
         );
     }
 
     #[test]
     fn missing_usage_vanishes_the_token_line() {
         assert_eq!(
-            render(&default_footer(), &target(), "💭", "", "", None),
-            "💭【w1:p1】\n🖥testbox 📁~/proj"
+            render(&default_footer(), &target(), "💭", "", None),
+            "💭【1ee28e8d】\n🖥testbox 📁~/proj"
         );
     }
 
@@ -341,8 +348,8 @@ mod tests {
     fn token_k_boundaries() {
         let f = default_footer();
         assert_eq!(
-            render(&f, &target(), "🔧", "", "", Some(&usage(999, 1000, 20000))),
-            "🔧【w1:p1】\n🖥testbox 📁~/proj\n⬆️999 ⚡️1K ⬇️20K"
+            render(&f, &target(), "🔧", "", Some(&usage(999, 1000, 20000))),
+            "🔧【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️999 ⚡️1K ⬇️20K"
         );
     }
 
@@ -352,7 +359,7 @@ mod tests {
             "{emoji} {device} I:{input_tokens}, C:{cache_read_input_tokens}, O:{output_tokens}",
         );
         assert_eq!(
-            render(&f, &target(), "✅", "", "", Some(&usage(0, 25000, 345))),
+            render(&f, &target(), "✅", "", Some(&usage(0, 25000, 345))),
             "✅ testbox, C:25K, O:345"
         );
     }

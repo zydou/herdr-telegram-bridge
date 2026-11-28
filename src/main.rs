@@ -1,17 +1,15 @@
 //! htb — herdr → Telegram, one-way and read-only.
 //!
-//! Tails every claude pane's session transcript and streams what it finds into
-//! a Telegram forum topic through the herdr-relay worker. Nothing comes back:
-//! Telegram is a pure output channel for this plugin.
+//! Tails every Claude Code session transcript on the machine and streams what
+//! it finds into a Telegram forum topic through the herdr-relay worker.
+//! Nothing comes back: Telegram is a pure output channel for this plugin.
 
 mod config;
 mod feed;
 mod footer;
-mod herdr;
 mod lock;
 mod logging;
 mod render;
-mod resolve;
 mod spawn;
 mod tailer;
 mod telegram;

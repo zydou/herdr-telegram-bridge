@@ -5,7 +5,7 @@ edition = "2024"
 # 1.89 = std::fs::File::try_lock
 rust-version = "1.89"
 license = "MIT"
-description = "Watch your herdr agents from Telegram: a read-only stream of what every claude pane is thinking, doing and saying."
+description = "Watch your Claude Code sessions from Telegram: a read-only stream of what every session on this machine is thinking, doing and saying."
 
 [[bin]]
 name = "htb"

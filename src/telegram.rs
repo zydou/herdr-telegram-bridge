@@ -176,10 +176,10 @@ where
     Err(err)
 }
 
-/// The pane/agent pair as log fields; each "" when absent.
+/// The session/title pair as log fields; each "" when absent.
 fn target_who(target: Option<&Target>) -> (String, String) {
     match target {
-        Some(t) => (t.pane.clone(), t.agent.clone()),
+        Some(t) => (t.session.clone(), t.title.clone()),
         None => (String::new(), String::new()),
     }
 }
@@ -222,7 +222,7 @@ pub fn send_text(
         }
         Ok(_) => {
             let sent = params["text"].as_str().unwrap_or_default().to_string();
-            let (pane, agent) = target_who(target);
+            let (session, title) = target_who(target);
             logging::log(
                 "sent text",
                 &[
@@ -234,8 +234,8 @@ pub fn send_text(
                             .collect::<String>()
                             .as_str(),
                     ),
-                    ("pane", &pane),
-                    ("agent", &agent),
+                    ("session", &session),
+                    ("title", &title),
                     ("source", source),
                 ],
             );
@@ -279,7 +279,7 @@ pub fn send_rich(
             Err(e)
         }
         Ok(_) => {
-            let (pane, agent) = target_who(target);
+            let (session, title) = target_who(target);
             logging::log(
                 "sent rich",
                 &[
@@ -292,8 +292,8 @@ pub fn send_rich(
                             .collect::<String>()
                             .as_str(),
                     ),
-                    ("pane", &pane),
-                    ("agent", &agent),
+                    ("session", &session),
+                    ("title", &title),
                     ("source", source),
                 ],
             );

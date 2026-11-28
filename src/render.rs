@@ -8,16 +8,22 @@
 //! content block never becomes a `Block` at all. Any line that fails to
 //! deserialize is skipped, never fatal.
 //!
+//! The same rows also label the stream: `ai-title`/`agent-name` rows carry
+//! the session's title and every row carries its `cwd`. `chunk_meta` reads
+//! those without rendering them; `backscan_title` recovers a title written
+//! behind the EOF cursor when a file starts streaming.
+//!
 //! Each thinking and each text block becomes its own message; adjacent
-//! tool_use blocks merge into one until the join would outgrow a rich message.
-//! Oversized bodies are split, never silently clipped — a thinking/text block
-//! is clipped at the detail cap, a tool_use's arguments ride in full.
+//! tool_use blocks merge into one until the join would outgrow a rich
+//! message. Oversized bodies are split, never silently clipped.
 
 use crate::config::Config;
 use crate::footer;
-use crate::resolve::Agent;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// One rich message fits 32768 UTF-8 chars; stay under and leave headroom.
 pub const RICH_CHARS: usize = 32000;
@@ -26,6 +32,10 @@ pub const RICH_CHARS: usize = 32000;
 pub const DETAIL_BLOCK_CHARS: usize = RICH_CHARS - 500;
 /// Bundles are joined under this; splitting happens with the same slack.
 const JOIN_CHARS: usize = RICH_CHARS - 300;
+/// How far back a one-time title scan may reach. ai-title rows repeat
+/// constantly (a live session writes one per turn or so), so the newest is
+/// well within this even for huge transcripts.
+const TAIL_BYTES: u64 = 2_000_000;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Usage {
@@ -92,37 +102,27 @@ pub struct Outbound {
     pub body: String,
     /// The rendered footer, reused verbatim for the plain-text fallback.
     pub footer: String,
-    /// Which agent this is about — log fields, and the pane key for the
-    /// per-pane ordered send lanes.
+    /// Which session this is about — log fields, and the key for the
+    /// per-session ordered send lanes.
     pub target: Target,
     /// The block category, for the log's source label.
     pub kind: Kind,
 }
 
-/// Where a message lives: this device, its folder, the pane it came from.
-/// Built from a herdr agent dict; `folder` is the ~-shortened cwd.
+/// Where a message lives: the session file it came from. `session` is the
+/// transcript's file stem — the send-lane key and the log identity; `title`
+/// is the newest `ai-title`/`agent-name` row seen for the session (empty
+/// until Claude Code writes one); `folder` is the ~-shortened cwd stamped
+/// on the rows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Target {
-    pub pane: String,
-    pub agent: String,
+    pub session: String,
+    pub title: String,
     pub folder: String,
 }
 
-impl Target {
-    pub fn from_agent(a: &Agent, home: &str) -> Target {
-        let folder = a
-            .cwd_path()
-            .map(|cwd| shorten_home(cwd, home))
-            .unwrap_or_default();
-        Target {
-            pane: a.pane_id.clone(),
-            agent: a.agent.clone(),
-            folder,
-        }
-    }
-}
-
-fn shorten_home(path: &str, home: &str) -> String {
+/// ~-shorten an absolute path for display.
+pub fn shorten_home(path: &str, home: &str) -> String {
     if !home.is_empty()
         && let Some(rest) = path.strip_prefix(home)
     {
@@ -131,41 +131,63 @@ fn shorten_home(path: &str, home: &str) -> String {
     path.to_string()
 }
 
+/// The metadata that rides alongside content rows. `ai_title`/`agent_name`
+/// appear only on their own row types (Claude Code writes them repeatedly
+/// while a session runs, carrying the session's display title); `cwd` rides
+/// on every content row.
+#[derive(Deserialize)]
+struct MetaRow {
+    #[serde(default, rename = "aiTitle")]
+    ai_title: Option<String>,
+    #[serde(default, rename = "agentName")]
+    agent_name: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The newest title and cwd a chunk mentions, None when it says nothing.
+/// These rows never render — they only label the session.
+pub fn chunk_meta(chunk: &str) -> (Option<String>, Option<String>) {
+    let mut title = None;
+    let mut cwd = None;
+    for line in chunk.lines() {
+        let Ok(m) = serde_json::from_str::<MetaRow>(line) else {
+            continue;
+        };
+        if let Some(t) = m.ai_title.or(m.agent_name).filter(|t| !t.trim().is_empty()) {
+            title = Some(t);
+        }
+        if let Some(c) = m.cwd.filter(|c| !c.is_empty()) {
+            cwd = Some(c);
+        }
+    }
+    (title, cwd)
+}
+
+/// The newest title in a transcript's tail. A session that was already
+/// running before the daemon attached has its title rows behind the EOF
+/// cursor; this one-time backward scan recovers the label so the first
+/// messages of a freshly attached stream aren't anonymous.
+pub fn backscan_title(path: &Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    for line in String::from_utf8_lossy(&bytes).lines().rev() {
+        if let Ok(m) = serde_json::from_str::<MetaRow>(line)
+            && let Some(t) = m.ai_title.or(m.agent_name).filter(|t| !t.trim().is_empty())
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Parse one jsonl line; None on unparseable input (skipped, never fatal).
 pub fn parse_row(line: &str) -> Option<Row> {
     serde_json::from_str(line).ok()
-}
-
-/// The timestamp of the newest assistant text in a parsed row, if it speaks.
-/// Freshness scoring in resolve.rs consumes this.
-pub fn spoken_at(row: &Row) -> Option<f64> {
-    match row {
-        Row::Assistant {
-            timestamp, message, ..
-        } => {
-            let ts = timestamp
-                .as_deref()
-                .and_then(crate::logging::parse_rfc3339_secs);
-            match message {
-                Some(m) if m.role.as_deref() == Some("assistant") && m.has_text() => ts,
-                _ => None,
-            }
-        }
-        Row::Ignored => None,
-    }
-}
-
-impl AssistantMsg {
-    fn has_text(&self) -> bool {
-        match &self.content {
-            Some(serde_json::Value::Array(items)) => items.iter().any(|v| {
-                serde_json::from_value::<Block>(v.clone())
-                    .map(|b| matches!(b, Block::Text { ref text } if !text.trim().is_empty()))
-                    .unwrap_or(false)
-            }),
-            _ => false,
-        }
-    }
 }
 
 /// Which outbound stream a message belongs to; also the footer emoji and the
@@ -260,7 +282,6 @@ pub fn render_chunk(
     chunk: &str,
     cfg: &Config,
     target: &Target,
-    title: &str,
     cwd: &str,
     enabled: &HashSet<String>,
 ) -> Vec<Outbound> {
@@ -290,7 +311,7 @@ pub fn render_chunk(
 
     let mut out = Vec::new();
     for (kind, body, usage) in bundles {
-        let footer = footer::render(cfg, target, kind.emoji(), title, cwd, Some(&usage));
+        let footer = footer::render(cfg, target, kind.emoji(), cwd, Some(&usage));
         for part in crate::telegram::split_text(&body, JOIN_CHARS) {
             out.push(Outbound {
                 body: part,
@@ -326,8 +347,8 @@ mod tests {
 
     fn target() -> Target {
         Target {
-            pane: "w1:p1".into(),
-            agent: "claude".into(),
+            session: "1ee28e8d".into(),
+            title: "fix bug".into(),
             folder: "~/proj".into(),
         }
     }
@@ -355,7 +376,7 @@ mod tests {
             serde_json::json!([{"type": "thinking", "thinking": " hush "}, {"type": "text", "text": " hello "}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(out[0].kind, Kind::Thinking);
         assert_eq!(out[0].body, "hush");
         assert_eq!(out[1].kind, Kind::Text);
@@ -372,7 +393,7 @@ mod tests {
         );
         let mut enabled = HashSet::new();
         enabled.insert("text".to_string());
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &enabled);
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &enabled);
         assert_eq!(bodies(&out), ["hello"]);
     }
 
@@ -382,7 +403,7 @@ mod tests {
             serde_json::json!([{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(
             bodies(&out),
             ["🔧 **Bash**\n```json\n{\n  \"command\": \"ls\"\n}\n```"]
@@ -402,7 +423,7 @@ mod tests {
                 "2026-08-22T10:00:01Z"
             ),
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(out.len(), 1);
         assert!(out[0].body.contains("Bash") && out[0].body.contains("Read"));
     }
@@ -415,7 +436,7 @@ mod tests {
             serde_json::json!([{"type": "tool_use", "name": "Write", "input": {"content": long}}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert!(out.len() >= 2, "must split, not clip");
         assert!(
             out.iter().map(|o| o.body.chars().count()).sum::<usize>() >= 40_000,
@@ -430,7 +451,7 @@ mod tests {
             serde_json::json!([{"type": "tool_result", "content": "secret"}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert!(out.is_empty());
     }
 
@@ -441,7 +462,7 @@ mod tests {
             "message": {"role": "assistant", "content": [{"type": "text", "text": "subagent talk"}]}
         })
         .to_string();
-        assert!(render_chunk(&chunk, &cfg(), &target(), "", "", &all()).is_empty());
+        assert!(render_chunk(&chunk, &cfg(), &target(), "", &all()).is_empty());
     }
 
     #[test]
@@ -449,8 +470,8 @@ mod tests {
         let user = r#"{"type": "user", "message": {"role": "user", "content": []}}"#;
         let bookkeeping =
             r#"{"type": "queue-operation", "message": {"role": "assistant", "content": []}}"#;
-        assert!(render_chunk(user, &cfg(), &target(), "", "", &all()).is_empty());
-        assert!(render_chunk(bookkeeping, &cfg(), &target(), "", "", &all()).is_empty());
+        assert!(render_chunk(user, &cfg(), &target(), "", &all()).is_empty());
+        assert!(render_chunk(bookkeeping, &cfg(), &target(), "", &all()).is_empty());
     }
 
     #[test]
@@ -462,7 +483,7 @@ mod tests {
             "message": {"role": "assistant", "content": [{"type": "text", "text": "echo"}]}
         })
         .to_string();
-        assert!(render_chunk(&blob, &cfg(), &target(), "", "", &all()).is_empty());
+        assert!(render_chunk(&blob, &cfg(), &target(), "", &all()).is_empty());
     }
 
     #[test]
@@ -472,7 +493,7 @@ mod tests {
             serde_json::json!([{"type": "thinking", "thinking": long}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(out.len(), 1);
         assert!(out[0].body.chars().count() < 40_000);
         assert!(out[0].body.ends_with('…'));
@@ -486,7 +507,7 @@ mod tests {
             serde_json::json!([{"type": "tool_use", "name": "AskUserQuestion", "input": {"question": "ship it?"}}]),
             "2026-08-22T10:00:00Z",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(out.len(), 1);
         assert!(out[0].body.contains("AskUserQuestion"));
         assert!(out[0].body.contains("ship it?"));
@@ -499,7 +520,7 @@ mod tests {
                 serde_json::json!([{"type": "text", "text": "ok"}]),
                 "2026-08-22T10:00:00Z",
             );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", "", &all());
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
         assert_eq!(bodies(&out), ["ok"]);
     }
 
@@ -511,32 +532,72 @@ mod tests {
         );
         let mut c = cfg();
         c.footer_format = "{input_tokens}".into();
-        let out = render_chunk(&chunk, &c, &target(), "", "", &all());
+        let out = render_chunk(&chunk, &c, &target(), "", &all());
         assert_eq!(out[0].footer, "7");
     }
 
     #[test]
-    fn target_folder_shortens_home() {
-        let a = Agent {
-            pane_id: "w1:p9".into(),
-            agent: "claude".into(),
-            cwd: Some("/home/someone/proj".into()),
-            foreground_cwd: None,
-            terminal_title_stripped: None,
-            terminal_title: None,
-            session: None,
-        };
-        assert_eq!(Target::from_agent(&a, "/home/someone").folder, "~/proj");
+    fn folder_shortens_home() {
         assert_eq!(
-            Target::from_agent(&a, "/other").folder,
+            shorten_home("/home/someone/proj", "/home/someone"),
+            "~/proj"
+        );
+        assert_eq!(
+            shorten_home("/home/someone/proj", "/other"),
             "/home/someone/proj"
         );
-        // cwd missing: the foreground cwd stands in
-        let fg = Agent {
-            cwd: None,
-            foreground_cwd: Some("/home/someone/other".into()),
-            ..a
-        };
-        assert_eq!(Target::from_agent(&fg, "/home/someone").folder, "~/other");
+        assert_eq!(shorten_home("/x", ""), "/x");
+    }
+
+    #[test]
+    fn chunk_meta_reads_title_and_cwd_from_label_rows() {
+        let chunk = concat!(
+            r#"{"type":"user","cwd":"/home/u/p"}"#,
+            "\n",
+            r#"{"type":"assistant","cwd":"/home/u/p"}"#,
+            "\n",
+            r#"{"type":"ai-title","aiTitle":"rust-rewrite"}"#,
+            "\n",
+        );
+        assert_eq!(
+            chunk_meta(chunk),
+            (Some("rust-rewrite".into()), Some("/home/u/p".into()))
+        );
+        // agent-name labels the same way and the newest row wins
+        let chunk = concat!(
+            r#"{"type":"agent-name","agentName":"old"}"#,
+            "\n",
+            r#"{"type":"ai-title","aiTitle":"new"}"#,
+            "\n",
+        );
+        assert_eq!(chunk_meta(chunk).0, Some("new".into()));
+        // content-only chunk says nothing
+        assert_eq!(
+            chunk_meta(r#"{"type":"assistant","message":{}}"#),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn backscan_title_finds_the_newest_behind_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("s.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                r#"{"type":"ai-title","aiTitle":"first"}"#,
+                "\n",
+                r#"{"type":"user"}"#,
+                "\n",
+                r#"{"type":"ai-title","aiTitle":"second"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(backscan_title(&p), Some("second".into()));
+        // nothing to find → None
+        let empty = tmp.path().join("none.jsonl");
+        fs::write(&empty, r#"{"type":"user"}"#).unwrap();
+        assert_eq!(backscan_title(&empty), None);
     }
 }

@@ -46,16 +46,16 @@ cargo build --release
 
 ## 调试
 
-- 日志是插件状态目录的 `log.jsonl`（每行一个 JSON 对象：`ts` / `msg` 必有，发送类记录再带 `content` / `pane` / `agent` / `source`）。守护进程把 stderr 接到这个文件，接管前超 10MB 先截断；前台 `htb daemon` 的同一批日志直接落终端。
+- 日志是插件状态目录的 `log.jsonl`（每行一个 JSON 对象：`ts` / `msg` 必有，发送类记录再带 `content` / `session` / `title` / `source`）。守护进程把 stderr 接到这个文件，接管前超 10MB 先截断；前台 `htb daemon` 的同一批日志直接落终端。
 - 手动前台跑：`HERDR_PLUGIN_STATE_DIR=… HERDR_PLUGIN_CONFIG_DIR=… htb daemon`（env 不设则回退 XDG 布局，与生产共享同一份状态）。
 - 排查「发送失败」看中继的 D1 `api_calls` 表（Telegram 的原话在里面），见 `relay/README.md`。
 
 ## 架构速览
 
-单线程采集循环（1s 一轮）：现读配置 → 刷新 herdr pane 列表（失败时静默继续用冻结列表扫，不写日志）→ 逐 pane 定位 transcript、tail 增量行、渲染成消息 → 按 pane 分组 `thread::scope` 并行发送（组内串行保序，组间并行）。游标全在内存、每轮零磁盘写，重启从 EOF 起绝不回放。守护进程持 flock 单例，`stop` 以锁释放为唯一成功判据。零全局状态文件、零信号 handler——SIGTERM 直接杀死进程，内核释放锁。
+单线程采集循环（1s 一轮）：现读配置 → 扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat，被写的才打开读增量）→ 抽取标题/cwd → 渲染成消息 → 按 session 分组 `thread::scope` 并行发送（组内串行保序，组间并行）。**本机所有 Claude Code 会话都进流**（不限于 herdr pane），不调用 herdr CLI；标题/cwd 取自行内的 `ai-title`/`agent-name`/`cwd` 字段。游标全在内存、每轮零磁盘写，重启从 EOF 起绝不回放。守护进程持 flock 单例，`stop` 以锁释放为唯一成功判据。零全局状态文件、零信号 handler——SIGTERM 直接杀死进程，内核释放锁。
 
 模块（导入方向无环）：
 
 ```text
-config, logging, lock → render(footer) → resolve, tailer → herdr, telegram → spawn, feed → main
+config, logging, lock → tailer → render(footer) → telegram → spawn, feed → main
 ```

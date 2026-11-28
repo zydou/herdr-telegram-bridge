@@ -1,20 +1,24 @@
 //! The daemon's single-threaded feed loop.
 //!
-//! One cycle every POLL_SECONDS: re-read the config, refresh herdr's pane
-//! listing when it has gone stale, tail each claude pane's transcript, render
-//! the new lines, then hand the messages to one worker thread per pane —
-//! ordered within a pane (Telegram arrival order is the reading order),
-//! parallel across panes (each message's round trip is a few hundred
+//! One cycle every POLL_SECONDS: re-read the config, then walk every session
+//! jsonl under ~/.claude/projects — each file costs one stat through the
+//! tailer's cursor, and the handful actually being written yield their new
+//! lines, which render into messages and go to one worker thread per session
+//! — ordered within a session (Telegram arrival order is the reading order),
+//! parallel across sessions (each message's round trip is a few hundred
 //! milliseconds, so a single serial sender would overrun the sweep period
 //! with several active sessions).
 //!
+//! There is no herdr in the loop: a transcript being written IS a live
+//! session, so the files themselves are the pane list — every Claude Code
+//! session on the machine streams, herdr-hosted or not. What herdr used to
+//! supply comes from the rows instead: the session's title (ai-title /
+//! agent-name rows) and its cwd. herdr's startup hook still boots the
+//! daemon, but nothing in it ever calls back.
+//!
 //! The cadence costs no disk: cursors live in memory, there is no state
 //! file, and the only recurring writes are the per-message send logs — the
-//! config re-read and the resolve/tail passes are page-cache reads. Listing
-//! failures log nothing for the same reason: at a 1s cadence an outage would
-//! mean one JSONL line per second of pure disk wear, and the outage is
-//! herdr's own state to diagnose; the daemon just keeps sweeping the frozen
-//! listing until herdr answers again.
+//! config re-read and the tail passes are page-cache reads.
 //!
 //! There is no signal handler: SIGTERM kills the process, the kernel releases
 //! the flock, and the in-memory cursors die with it — a restart re-attaches at
@@ -24,14 +28,13 @@
 //! from `htb status` an idle daemon is indistinguishable from a working one.
 
 use crate::config::{self, Config};
-use crate::herdr;
 use crate::lock;
 use crate::logging;
 use crate::render::{self, Outbound, Target};
-use crate::resolve;
 use crate::tailer::Tails;
 use crate::telegram;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -40,9 +43,10 @@ const POLL_SECONDS: Duration = Duration::from_secs(1);
 
 struct Feed {
     tails: Tails,
-    resolver: resolve::Resolver,
-    listing: Vec<resolve::Agent>,
-    listing_at: Option<Instant>,
+    /// The latest title per session file, from ai-title/agent-name rows. An
+    /// entry exists only after the file first produced content — dead
+    /// transcripts never pay the one-time backscan.
+    titles: HashMap<PathBuf, String>,
     home: PathBuf,
 }
 
@@ -62,9 +66,7 @@ pub fn run_daemon(state: &Path) -> ExitCode {
 
     let mut feed = Feed {
         tails: Tails::default(),
-        resolver: resolve::Resolver::default(),
-        listing: Vec::new(),
-        listing_at: None,
+        titles: HashMap::new(),
         home: std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default(),
@@ -95,47 +97,60 @@ impl Feed {
             return Some(POLL_SECONDS);
         }
 
-        self.refresh_listing();
-
         let enabled: HashSet<String> = cfg.agent_details.iter().cloned().collect();
-        let now = now_secs();
-        let mut by_pane: HashMap<String, Vec<Outbound>> = HashMap::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        for agent in &self.listing {
-            if agent.agent != "claude" {
-                continue; // claude-only: no other agent's transcripts are read
+        let home = self.home.to_string_lossy().into_owned();
+        let projects = self.home.join(".claude").join("projects");
+        let mut by_session: HashMap<String, Vec<Outbound>> = HashMap::new();
+
+        for store in fs::read_dir(&projects).into_iter().flatten().flatten() {
+            for entry in fs::read_dir(store.path()).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "jsonl") {
+                    continue;
+                }
+                let Some(chunk) = self.tails.drain(&path) else {
+                    continue;
+                };
+                if chunk.is_empty() {
+                    continue; // a lone newline: consumed, nothing to say
+                }
+
+                let (in_chunk_title, cwd) = render::chunk_meta(&chunk);
+                // a title row in this chunk wins; otherwise the remembered one;
+                // otherwise a one-time backward scan of the file's tail — the
+                // rows written before the daemon attached sit behind the EOF
+                // cursor. The empty result is remembered too, so the backscan
+                // happens once per file, not once per chunk.
+                let title = match in_chunk_title {
+                    Some(t) => {
+                        self.titles.insert(path.clone(), t.clone());
+                        t
+                    }
+                    None => self
+                        .titles
+                        .entry(path.clone())
+                        .or_insert_with(|| render::backscan_title(&path).unwrap_or_default())
+                        .clone(),
+                };
+                let cwd = cwd.unwrap_or_default();
+                let Some(session) = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let target = Target {
+                    session: session.clone(),
+                    title,
+                    folder: render::shorten_home(&cwd, &home),
+                };
+                let msgs = render::render_chunk(&chunk, &cfg, &target, &cwd, &enabled);
+                by_session.entry(session).or_default().extend(msgs);
             }
-            let Some(tf) = self.resolver.session_file(
-                &self.home,
-                agent.session.as_ref(),
-                agent.cwd_path(),
-                now,
-            ) else {
-                continue;
-            };
-            // two panes can resolve to one file (compaction keeps parent and
-            // successor both alive): the first pane to reach it owns the batch
-            if !seen.insert(tf.clone()) {
-                continue;
-            }
-            let Some(chunk) = self.tails.drain(&tf) else {
-                continue;
-            };
-            let target = Target::from_agent(agent, &self.home.to_string_lossy());
-            let msgs = render::render_chunk(
-                &chunk,
-                &cfg,
-                &target,
-                &agent.display_title(),
-                agent.cwd_path().unwrap_or(""),
-                &enabled,
-            );
-            by_pane.entry(target.pane.clone()).or_default().extend(msgs);
         }
-        if !by_pane.is_empty() {
+
+        if !by_session.is_empty() {
             let chat = cfg.chat_id.clone();
             std::thread::scope(|s| {
-                for msgs in by_pane.values() {
+                for msgs in by_session.values() {
                     let cfg = &cfg;
                     let chat = &chat;
                     s.spawn(move || {
@@ -148,25 +163,6 @@ impl Feed {
         }
         Some(POLL_SECONDS)
     }
-
-    /// Refresh the pane listing when it has gone stale (≥ one poll cycle).
-    /// A failed refresh keeps the frozen listing sweeping — herdr being down
-    /// must not silence panes it already reported — and that is all: the
-    /// failure is not logged. At a 1s cadence one JSONL line per second of
-    /// outage is pure disk wear for no information (herdr's own state is
-    /// where an outage is diagnosed), and recovery is automatic — the next
-    /// successful refresh replaces the listing and life goes on. Panes
-    /// created during a long outage are simply invisible until then.
-    fn refresh_listing(&mut self) {
-        let fresh = self.listing_at.is_some_and(|t| t.elapsed() < POLL_SECONDS);
-        if fresh {
-            return;
-        }
-        if let Ok(listing) = herdr::agent_list() {
-            self.listing = listing;
-            self.listing_at = Some(Instant::now());
-        }
-    }
 }
 
 /// Send one message: rich first, plain on rejection — the caller's own
@@ -178,11 +174,4 @@ fn send_outbound(cfg: &Config, chat: &str, m: &Outbound) {
         let plain = format!("{}\n\n{}", m.body, m.footer);
         let _ = telegram::send_text(cfg, chat, &plain, Some(&m.target), "sweep");
     }
-}
-
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
 }
