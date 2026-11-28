@@ -1,8 +1,8 @@
 # htb
 
-一个把 agent pane（Claude Code）的会话过程流到 Telegram 的 herdr 插件——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道。没有任何 Telegram → herdr 的通路：bot 对手机而言是一个只发不收的账号。
+一个把**本机全部 Claude Code 会话**流到 Telegram 的守护进程——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道，bot 对手机而言是一个只发不收的账号。守护进程直接扫 `~/.claude/projects/*/*.jsonl`：在被写的文件就是活会话，**不调用 herdr CLI**，不在 herdr 里跑的 claude 照样进流。
 
-htb 是一个单文件 Rust 二进制：`cargo build --release` 后把 `target/release/htb` 放进 PATH（如 `~/bin`），herdr 的钩子经 PATH 拉起它。无 `[[build]]` 段——升级就是重新编译替换二进制。
+htb 是一个单文件 Rust 二进制：`cargo build --release` 后把 `target/release/htb` 放进 PATH（如 `~/bin`），herdr 的 `[[startup]]` 钩子经 PATH 拉起它（仅作插件宿主；守护进程本身不依赖 herdr）。无 `[[build]]` 段——升级就是重新编译替换二进制。
 
 ## 它推送什么
 
