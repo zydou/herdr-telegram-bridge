@@ -163,12 +163,14 @@ pub fn shorten_home(path: &str, home: &str) -> String {
 /// The metadata that rides alongside content rows. `ai_title`/`agent_name`
 /// appear only on their own row types (Claude Code writes them repeatedly
 /// while a session runs, carrying the session's display title); `cwd` rides
-/// on every content row; `message` rides on user rows and is read only for
-/// the title fallback — a bare string is a typed prompt, a block array is
-/// scanned for text blocks (tool results live in the same array and are
-/// skipped by construction: they never carry a `text` block).
+/// on every content row; `message` rides on user AND assistant rows — only
+/// the user rows' content is the typed prompt, so the row type gates that
+/// read (an assistant row's text blocks are the reply itself and must never
+/// become the title).
 #[derive(Deserialize)]
 struct MetaRow {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     #[serde(default, rename = "aiTitle")]
     ai_title: Option<String>,
     #[serde(default, rename = "agentName")]
@@ -226,7 +228,8 @@ pub fn chunk_meta(chunk: &str) -> (Option<String>, Option<String>, Option<String
         if let Some(c) = m.cwd.filter(|c| !c.is_empty()) {
             cwd = Some(c);
         }
-        if !m.is_meta
+        if m.kind.as_deref() == Some("user")
+            && !m.is_meta
             && !m.is_compact_summary
             && let Some(msg) = m.message
         {
@@ -256,7 +259,8 @@ pub fn backscan_title(path: &Path) -> Option<String> {
             if let Some(t) = m.ai_title.or(m.agent_name).filter(|t| !t.trim().is_empty()) {
                 return Some(t);
             }
-            if !m.is_meta
+            if m.kind.as_deref() == Some("user")
+                && !m.is_meta
                 && !m.is_compact_summary
                 && let Some(msg) = m.message
                 && let Some(t) = msg
@@ -688,6 +692,17 @@ mod tests {
     }
 
     #[test]
+    fn chunk_meta_never_reads_an_assistant_reply_as_the_user_prompt() {
+        // assistant rows carry a `message` too — its text is the reply body,
+        // and a leak here titles the stream with what the agent SAID
+        let chunk = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"这是 Agent 的回复正文"}]}}"#,
+            "\n",
+        );
+        assert_eq!(chunk_meta(chunk), (None, None, None));
+    }
+
+    #[test]
     fn chunk_meta_skips_injected_and_noise_user_rows() {
         let chunk = concat!(
             // isMeta / compact summary injections
@@ -762,6 +777,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(backscan_title(&p), Some("修一下登录页".into()));
+    }
+
+    #[test]
+    fn backscan_title_skips_assistant_replies_on_the_way_back() {
+        // the newest tail row is usually an assistant reply — walking in
+        // reverse must pass over it and land on the user prompt before it
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("s.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                r#"{"type":"user","message":{"content":"真实用户输入"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Agent 回复占满尾部"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(backscan_title(&p), Some("真实用户输入".into()));
     }
 
     #[test]
