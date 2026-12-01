@@ -130,18 +130,24 @@ jobs:
       # the x86_64 runner it cross-compiles; on the arm64 runner it builds the matching-arch target
       # natively (still applying the gnu glibc pin). macOS builds natively with plain cargo and
       # needs neither.
+      #
+      # Both installs are version-pinned and cache-friendly. mlugg/setup-zig caches the tarball
+      # across runs behind mirrors + a minisign check; taiki-e/install-action downloads the
+      # cargo-zigbuild release binary with a SHA256 check. The curl|bash binstall pipeline this
+      # replaces pulled straight from releases/latest every run — it was the one un-cached,
+      # un-pinned fetch in the workflow, and the only job ever lost to a CDN hiccup (HTTP 618,
+      # v2.1.0's first run) died in it.
       - name: Install zig
         if: ${{ matrix.zig }}
-        uses: vercel-labs/setup-zig@v1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
 
       - name: Install cargo-zigbuild
         if: ${{ matrix.zig }}
-        shell: bash
-        run: |
-          # Fetch a prebuilt cargo-zigbuild binary rather than `cargo install cargo-zigbuild`,
-          # which spends several minutes compiling a tool the job uses once.
-          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-          cargo binstall --locked --no-confirm cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
 
       - name: cache
         uses: Swatinem/rust-cache@v2
