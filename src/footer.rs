@@ -21,9 +21,9 @@ enum Part<'a> {
     Token(&'a str),
 }
 
-/// Render the footer for one outbound message. An empty title falls back to
-/// the session id, and an empty folder does the same — an unnamed stream
-/// stays identifiable on the phone.
+/// Render the footer for one outbound message. An empty folder falls back to
+/// the session id; an empty title renders nothing — 【】 pairs around it
+/// vanish, and the stream stays labeled by the folder line.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     cfg: &Config,
@@ -44,14 +44,7 @@ pub fn render(
     );
     fields.insert("session", target.session.clone());
     fields.insert("cwd", cwd.to_string());
-    fields.insert(
-        "title",
-        if target.title.is_empty() {
-            target.session.clone()
-        } else {
-            target.title.clone()
-        },
-    );
+    fields.insert("title", target.title.clone());
     fields.insert("device", cfg.device.clone());
     for f in TOKEN_FIELDS {
         let v = usage.and_then(|u| u.get(f)).unwrap_or(0);
@@ -261,11 +254,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_title_falls_back_to_session() {
+    fn empty_title_vanishes_with_its_brackets() {
         let f = default_footer();
         assert_eq!(
             render(&f, &target(), "💭", "", None),
-            "💭【1ee28e8d】\n🖥testbox 📁~/proj"
+            "💭\n🖥testbox 📁~/proj"
         );
     }
 
@@ -277,7 +270,7 @@ mod tests {
         };
         assert_eq!(
             render(&default_footer(), &t, "💭", "", None),
-            "💭【1ee28e8d】\n🖥testbox 📁1ee28e8d"
+            "💭\n🖥testbox 📁1ee28e8d"
         );
     }
 
@@ -290,7 +283,7 @@ mod tests {
         );
         assert_eq!(
             render(&f, &target(), "✅", "", None),
-            "✅ testbox • ~/proj • 1ee28e8d"
+            "✅ testbox • ~/proj" // the orphaned separator trims off the end
         );
     }
 
@@ -299,7 +292,7 @@ mod tests {
         let f = cfg("{emoji} {nope} · {folder}\n{title}\n{cwd}");
         assert_eq!(
             render(&f, &target(), "✅", "/home/d/proj deep", None),
-            "✅ · ~/proj\n1ee28e8d\n/home/d/proj deep"
+            "✅ · ~/proj\n/home/d/proj deep"
         );
     }
 
@@ -314,7 +307,7 @@ mod tests {
         let f = default_footer();
         assert_eq!(
             render(&f, &target(), "💭", "", Some(&usage(1400, 0, 345))),
-            "💭【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️1.4K ⬇️345"
+            "💭\n🖥testbox 📁~/proj\n⬆️1.4K ⬇️345"
         );
     }
 
@@ -332,7 +325,7 @@ mod tests {
         let f = default_footer();
         assert_eq!(
             render(&f, &target(), "💭", "", Some(&usage(1400, 25000, 0))),
-            "💭【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️1.4K ⚡️25K"
+            "💭\n🖥testbox 📁~/proj\n⬆️1.4K ⚡️25K"
         );
     }
 
@@ -340,7 +333,7 @@ mod tests {
     fn missing_usage_vanishes_the_token_line() {
         assert_eq!(
             render(&default_footer(), &target(), "💭", "", None),
-            "💭【1ee28e8d】\n🖥testbox 📁~/proj"
+            "💭\n🖥testbox 📁~/proj"
         );
     }
 
@@ -349,7 +342,7 @@ mod tests {
         let f = default_footer();
         assert_eq!(
             render(&f, &target(), "🔧", "", Some(&usage(999, 1000, 20000))),
-            "🔧【1ee28e8d】\n🖥testbox 📁~/proj\n⬆️999 ⚡️1K ⬇️20K"
+            "🔧\n🖥testbox 📁~/proj\n⬆️999 ⚡️1K ⬇️20K"
         );
     }
 

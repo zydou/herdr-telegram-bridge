@@ -59,7 +59,7 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 把 transcript 当日志 tail——字节偏移游标存内存（`tailer::Tails`），**键是 transcript 路径**，只消费完整行；首次 attach 一律从 EOF 起，绝不回放历史。每个文件独立游标天然去重——同一路径一轮只 tail 一次，不存在重复发送。
 
-会话的元数据也从行里来：`ai-title`/`agent-name` 行带会话标题（Claude Code 反复写，取最新），每条内容行带 `cwd`。`chunk_meta` 逐行提取这两样；EOF 挂载时已写在游标之后的标题由 `backscan_title` 一次性回扫尾部 2MB 找回（**惰性**：只在文件第一次真正产出内容时才扫，死文件永不付费；空结果也记下，防止每块都重扫）。
+会话的元数据也从行里来：`ai-title`/`agent-name` 行带会话标题（Claude Code 反复写，取最新），每条内容行带 `cwd`，user 行的字符串 content 是用户输入（标题回退的素材）。标题回退链：ai-title/agent-name → 最新用户输入前 30 字符（`fallback_title`，空白压平、按字符截断；无头会话永不写标题行，靠这级命名）→ `backscan_title` 尾部回扫（同样两级）→ 空串。`chunk_meta` 逐行提取三样；user 行要跳过 `isMeta`/`isCompactSummary` 注入与系统占位前缀（`user_noise`：`<command-`、`<bash-input>`、`[Image:`、`[Request interrupted` 等，全是 Claude Code 自己的包装行）；EOF 挂载时已写在游标之后的标题由 `backscan_title` 一次性回扫尾部 2MB 找回（**惰性**：只在文件第一次真正产出内容时才扫，死文件永不付费；空结果也记下，防止每块都重扫）。**footer 不回退 session UUID**：title 为空时 `【】` 整对消失，消息由 folder 行标注。
 
 **serde 把 transcript 过滤规则编码成类型保证**：`#[serde(tag = "type")] enum Row` 只认顶层 `"type": "assistant"`——`api-request-blob`（Claude Code 为校验 prompt cache 而哈希的整轮请求，把 thinking/text/tool_use 原样重放在 role "assistant" 下且无 timestamp/usage/uuid）落入 `#[serde(other)] Ignored`，重放防御不依赖运行时检查；`enum Block` 同理吃掉 tool_result（永不发送）。**注意 serde tag 匹配区分大小写**：变体必须 `rename` 成小写 `"assistant"`，且 `#[serde(tag="type")]` 属性本身别漏写——漏了就退化成外部标签表示，整行解析失败返回 None（测试全空，症状是「什么都没推」）。每条 thinking/text 独立成条（thinking 截断 RICH-500），tool_use → 名字+JSON 围栏（参数全文、缩进排版、preserve_order 保序，超长由发送端 `split_text` 分条，绝不静默截断）且相邻合并至 RICH-300。 `AskUserQuestion` / `ExitPlanMode` 没有 特例——它们作为普通 tool_use 流出去。
 
@@ -77,10 +77,10 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 ```sh
 cargo build --release             # 编译后放 ~/bin（用户手动）
-cargo test                        # 61 单测 + 2 子进程集成测试
+cargo test                        # 66 单测 + 2 子进程集成测试
 cargo clippy --all-targets        # 零警告
 
-htb ensure|daemon|stop|restart|status|test
+htb ensure|daemon|stop|restart|status|test|version
 
 herdr plugin action invoke htb.test        # 经 herdr 的同一批入口（仅菜单转发，守护进程不调 herdr）
 herdr plugin logs --plugin htb             # herdr 侧命令执行日志（不是 log.jsonl）

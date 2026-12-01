@@ -33,6 +33,7 @@ htb status      # 锁状态 + pid
 htb stop        # 停止（flock 是唯一判据：真见到锁释放才算成功）
 htb restart     # stop + ensure
 htb test        # 发一条测试消息到中继
+htb version     # 打印版本号
 htb daemon      # 前台跑（开发用，日志直接落终端）
 ```
 

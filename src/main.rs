@@ -40,6 +40,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "test" => test_message(),
+        "version" => {
+            println!("htb {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         _ => {
             eprintln!(
                 "htb — stream herdr's claude panes into Telegram\n\n\
@@ -49,7 +53,8 @@ fn main() -> ExitCode {
                  stop      stop the running daemon (refuses to lie: the flock is the verdict)\n\
                  restart   stop it and start a fresh one\n\
                  status    report whether the daemon is running\n\
-                 test      send a test message through the relay"
+                 test      send a test message through the relay\n\
+                 version   print the htb version"
             );
             ExitCode::FAILURE
         }

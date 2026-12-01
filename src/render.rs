@@ -10,8 +10,10 @@
 //!
 //! The same rows also label the stream: `ai-title`/`agent-name` rows carry
 //! the session's title and every row carries its `cwd`. `chunk_meta` reads
-//! those without rendering them; `backscan_title` recovers a title written
-//! behind the EOF cursor when a file starts streaming.
+//! those without rendering them, along with the newest user-typed message
+//! (the title fallback for transcripts Claude Code never names — headless
+//! runs, `claude -p`); `backscan_title` recovers both from behind the EOF
+//! cursor when a file starts streaming.
 //!
 //! Each thinking and each text block becomes its own message; adjacent
 //! tool_use blocks merge into one until the join would outgrow a rich
@@ -36,6 +38,33 @@ const JOIN_CHARS: usize = RICH_CHARS - 300;
 /// constantly (a live session writes one per turn or so), so the newest is
 /// well within this even for huge transcripts.
 const TAIL_BYTES: u64 = 2_000_000;
+/// The user-message title fallback: how much of the newest typed prompt
+/// stands in for a missing ai-title. Char count, not bytes — CJK input.
+const TITLE_CHARS: usize = 30;
+
+/// System-injected user rows that must never become a title: command
+/// wrappers, tool stdout echoes, image placeholders, interrupts, hook notes.
+/// Anything they share is coincidence of punctuation, not a shape to model —
+/// Claude Code formats these, so the prefixes are its surface, and a new
+/// wrapper shape would just title a stream with its own noise until trimmed
+/// here.
+fn user_noise(text: &str) -> bool {
+    text.starts_with('<') // <command-name>, <bash-input>, <local-command-*>, …
+        || text.starts_with("[Image: ")
+        || text.starts_with("[Request interrupted")
+        || text.starts_with("[Your previous response")
+        || text.starts_with("[File mod")
+        || text.starts_with("[Removed")
+        || text.starts_with("[Autocompact")
+        || text.starts_with("[Compacted")
+        || text.starts_with("[Local command")
+        || text.starts_with("[Command")
+        || text.starts_with("[Task notification")
+        || text.starts_with("[API")
+        || text.starts_with("[System")
+        || text.starts_with("Caveat:")
+        || text.starts_with("A session-scoped")
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Usage {
@@ -134,7 +163,10 @@ pub fn shorten_home(path: &str, home: &str) -> String {
 /// The metadata that rides alongside content rows. `ai_title`/`agent_name`
 /// appear only on their own row types (Claude Code writes them repeatedly
 /// while a session runs, carrying the session's display title); `cwd` rides
-/// on every content row.
+/// on every content row; `message` rides on user rows and is read only for
+/// the title fallback — a bare string is a typed prompt, a block array is
+/// scanned for text blocks (tool results live in the same array and are
+/// skipped by construction: they never carry a `text` block).
 #[derive(Deserialize)]
 struct MetaRow {
     #[serde(default, rename = "aiTitle")]
@@ -143,13 +175,47 @@ struct MetaRow {
     agent_name: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    message: Option<UserMsg>,
+    #[serde(default, rename = "isMeta")]
+    is_meta: bool,
+    #[serde(default, rename = "isCompactSummary")]
+    is_compact_summary: bool,
 }
 
-/// The newest title and cwd a chunk mentions, None when it says nothing.
-/// These rows never render — they only label the session.
-pub fn chunk_meta(chunk: &str) -> (Option<String>, Option<String>) {
+/// The `message` field of a user row, modeled only as far as the title
+/// fallback needs: content is either a typed prompt string or a block array.
+#[derive(Deserialize)]
+struct UserMsg {
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+}
+
+impl UserMsg {
+    /// The typed-prompt candidates this row carries, in order. A string
+    /// content is the prompt itself; a text block inside the array is one
+    /// (interrupt notices, command echoes and the like are filtered by
+    /// `user_noise` upstream).
+    fn texts(&self) -> Vec<String> {
+        match &self.content {
+            Some(serde_json::Value::String(s)) => vec![s.clone()],
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(|b| b.get("text"))
+                .filter_map(|t| t.as_str())
+                .map(String::from)
+                .collect(),
+            _ => vec![],
+        }
+    }
+}
+
+/// The newest title, cwd and user prompt a chunk mentions, None when it says
+/// nothing. Title/cwd rows never render — they only label the session.
+pub fn chunk_meta(chunk: &str) -> (Option<String>, Option<String>, Option<String>) {
     let mut title = None;
     let mut cwd = None;
+    let mut user_msg = None;
     for line in chunk.lines() {
         let Ok(m) = serde_json::from_str::<MetaRow>(line) else {
             continue;
@@ -160,14 +226,24 @@ pub fn chunk_meta(chunk: &str) -> (Option<String>, Option<String>) {
         if let Some(c) = m.cwd.filter(|c| !c.is_empty()) {
             cwd = Some(c);
         }
+        if !m.is_meta
+            && !m.is_compact_summary
+            && let Some(msg) = m.message
+        {
+            for t in msg.texts() {
+                if !t.trim().is_empty() && !user_noise(&t) {
+                    user_msg = Some(t);
+                }
+            }
+        }
     }
-    (title, cwd)
+    (title, cwd, user_msg)
 }
 
-/// The newest title in a transcript's tail. A session that was already
-/// running before the daemon attached has its title rows behind the EOF
-/// cursor; this one-time backward scan recovers the label so the first
-/// messages of a freshly attached stream aren't anonymous.
+/// The newest title or typed prompt in a transcript's tail. A session that
+/// was already running before the daemon attached has its title rows behind
+/// the EOF cursor; this one-time backward scan recovers the label so the
+/// first messages of a freshly attached stream aren't anonymous.
 pub fn backscan_title(path: &Path) -> Option<String> {
     let mut f = fs::File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
@@ -176,13 +252,31 @@ pub fn backscan_title(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).ok()?;
     for line in String::from_utf8_lossy(&bytes).lines().rev() {
-        if let Ok(m) = serde_json::from_str::<MetaRow>(line)
-            && let Some(t) = m.ai_title.or(m.agent_name).filter(|t| !t.trim().is_empty())
-        {
-            return Some(t);
+        if let Ok(m) = serde_json::from_str::<MetaRow>(line) {
+            if let Some(t) = m.ai_title.or(m.agent_name).filter(|t| !t.trim().is_empty()) {
+                return Some(t);
+            }
+            if !m.is_meta
+                && !m.is_compact_summary
+                && let Some(msg) = m.message
+                && let Some(t) = msg
+                    .texts()
+                    .into_iter()
+                    .rev()
+                    .find(|t| !t.trim().is_empty() && !user_noise(t))
+            {
+                return Some(t);
+            }
         }
     }
     None
+}
+
+/// The title fallback: the newest typed prompt's leading chars, newlines
+/// flattened — a footer line cannot hold a paragraph.
+pub fn fallback_title(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(TITLE_CHARS).collect()
 }
 
 /// Parse one jsonl line; None on unparseable input (skipped, never fatal).
@@ -561,7 +655,7 @@ mod tests {
         );
         assert_eq!(
             chunk_meta(chunk),
-            (Some("rust-rewrite".into()), Some("/home/u/p".into()))
+            (Some("rust-rewrite".into()), Some("/home/u/p".into()), None)
         );
         // agent-name labels the same way and the newest row wins
         let chunk = concat!(
@@ -574,8 +668,56 @@ mod tests {
         // content-only chunk says nothing
         assert_eq!(
             chunk_meta(r#"{"type":"assistant","message":{}}"#),
-            (None, None)
+            (None, None, None)
         );
+    }
+
+    #[test]
+    fn chunk_meta_takes_the_newest_user_prompt_as_title_fallback() {
+        let chunk = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"第一句话"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"  第二句话  "}}"#,
+            "\n",
+        );
+        let (title, _, user) = chunk_meta(chunk);
+        assert_eq!(user, Some("  第二句话  ".into()));
+        assert_eq!(title, None); // the fallback renders later, not here
+    }
+
+    #[test]
+    fn chunk_meta_skips_injected_and_noise_user_rows() {
+        let chunk = concat!(
+            // isMeta / compact summary injections
+            r#"{"type":"user","isMeta":true,"message":{"content":"hook injected"}}"#,
+            "\n",
+            r#"{"type":"user","isCompactSummary":true,"message":{"content":"continued from"}}"#,
+            "\n",
+            // tool results ride the same array shape — no text block, no title
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}"#,
+            "\n",
+            // Claude Code's own wrapper shapes
+            r#"{"type":"user","message":{"content":"[Image: original 2790x3905, displayed at 1429x2000. Multiply coordinates by 1.95 to map to original image.]"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"<command-name>/effort</command-name>"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"<bash-input>ls</bash-input>"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+            "\n",
+        );
+        assert_eq!(chunk_meta(chunk), (None, None, None));
+    }
+
+    #[test]
+    fn chunk_meta_extracts_text_blocks_from_user_arrays() {
+        let chunk = concat!(
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"看看这个"},{"type":"text","text":"第二段"}]}}"#,
+            "\n",
+        );
+        assert_eq!(chunk_meta(chunk).2, Some("第二段".into()));
     }
 
     #[test]
@@ -599,5 +741,38 @@ mod tests {
         let empty = tmp.path().join("none.jsonl");
         fs::write(&empty, r#"{"type":"user"}"#).unwrap();
         assert_eq!(backscan_title(&empty), None);
+    }
+
+    #[test]
+    fn backscan_title_falls_back_to_user_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("s.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                r#"{"type":"user","message":{"content":"noisy [Image: placeholder]"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[]}}"#,
+                "\n",
+                r#"{"type":"user","isMeta":true,"message":{"content":"injected"}}"#,
+                "\n",
+                r#"{"type":"user","message":{"content":"修一下登录页"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(backscan_title(&p), Some("修一下登录页".into()));
+    }
+
+    #[test]
+    fn fallback_title_flattens_and_clips() {
+        // newline-heavy input flattens to one footer-safe line
+        assert_eq!(fallback_title("第一段\n\n第二段"), "第一段 第二段");
+        // 30 chars, counted in chars not bytes — CJK survives
+        let long = "你為飛書文檔《新版中日交流标准日本语初级》產出修復 patch";
+        assert_eq!(fallback_title(long).chars().count(), 30);
+        assert!(fallback_title(long).ends_with('c')); // cut mid-ASCII tail, not mid-CJK
+        // short input passes through
+        assert_eq!(fallback_title("hi"), "hi");
     }
 }

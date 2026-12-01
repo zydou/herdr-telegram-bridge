@@ -43,8 +43,9 @@ const POLL_SECONDS: Duration = Duration::from_secs(1);
 
 struct Feed {
     tails: Tails,
-    /// The latest title per session file, from ai-title/agent-name rows. An
-    /// entry exists only after the file first produced content — dead
+    /// The latest label per session file: the ai-title/agent-name row when
+    /// the transcript has one, else the newest typed prompt's leading chars.
+    /// An entry exists only after the file first produced content — dead
     /// transcripts never pay the one-time backscan.
     titles: HashMap<PathBuf, String>,
     home: PathBuf,
@@ -115,23 +116,27 @@ impl Feed {
                     continue; // a lone newline: consumed, nothing to say
                 }
 
-                let (in_chunk_title, cwd) = render::chunk_meta(&chunk);
-                // a title row in this chunk wins; otherwise the remembered one;
-                // otherwise a one-time backward scan of the file's tail — the
-                // rows written before the daemon attached sit behind the EOF
-                // cursor. The empty result is remembered too, so the backscan
-                // happens once per file, not once per chunk.
-                let title = match in_chunk_title {
-                    Some(t) => {
-                        self.titles.insert(path.clone(), t.clone());
-                        t
-                    }
-                    None => self
-                        .titles
-                        .entry(path.clone())
-                        .or_insert_with(|| render::backscan_title(&path).unwrap_or_default())
-                        .clone(),
-                };
+                let (in_chunk_title, cwd, in_chunk_user) = render::chunk_meta(&chunk);
+                // a title row in this chunk wins; otherwise the newest typed
+                // prompt stands in (headless transcripts never write title
+                // rows); otherwise a one-time backward scan of the file's
+                // tail — the rows written before the daemon attached sit
+                // behind the EOF cursor. The empty result is remembered too,
+                // so the backscan happens once per file, not once per chunk.
+                let remembered = self.titles.entry(path.clone()).or_default();
+                let title =
+                    match in_chunk_title.or(in_chunk_user.map(|u| render::fallback_title(&u))) {
+                        Some(t) => {
+                            *remembered = t.clone();
+                            t
+                        }
+                        None => {
+                            if remembered.is_empty() {
+                                *remembered = render::backscan_title(&path).unwrap_or_default();
+                            }
+                            remembered.clone()
+                        }
+                    };
                 let cwd = cwd.unwrap_or_default();
                 let Some(session) = path.file_stem().map(|s| s.to_string_lossy().into_owned())
                 else {
