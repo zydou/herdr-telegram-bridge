@@ -70,6 +70,19 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+      # A v* tag is a release of a version, so the tag name must BE the
+      # version `htb version` prints — a mismatch ships binaries that report
+      # another release's number. v2.1.1 shipped as 2.1.0 this way.
+      - name: tag version matches Cargo.toml
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(cargo read-manifest --manifest-path Cargo.toml | grep -oP '"version":\s*"\K[^"]+')"
+          if [[ "$tag" != "$crate" ]]; then
+            echo "::error::tag v$tag does not match Cargo.toml version $crate — bump the version, commit, re-tag"
+            exit 1
+          fi
+
   target:
     # One job per (platform, ABI) pair. A target publishes its artifact only when its own test AND
     # build both succeed and the run was not a pull request. Releases are per-target, not atomic: if
