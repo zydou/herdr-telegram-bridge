@@ -95,9 +95,21 @@ pub enum Row {
         timestamp: Option<String>,
         message: Option<AssistantMsg>,
     },
+    /// Claude Code writes a `system` row when a turn ends; only the
+    /// `turn_duration` subtype says so — the others (compact_boundary, …)
+    /// fall through to Ignored by the subtype gate below.
+    #[serde(rename = "system")]
+    System { subtype: Option<String> },
     /// api-request-blob, user rows and every bookkeeping type — by construction.
     #[serde(other)]
     Ignored,
+}
+
+/// The `subtype: "turn_duration"` payload: how long the finished turn ran.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct TurnDuration {
+    #[serde(rename = "durationMs")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -295,6 +307,7 @@ pub enum Kind {
     Thinking,
     Text,
     ToolUse,
+    TurnDone,
 }
 
 impl Kind {
@@ -303,8 +316,23 @@ impl Kind {
             Kind::Thinking => "💭",
             Kind::Text => "⏳",
             Kind::ToolUse => "🔧",
+            Kind::TurnDone => "✅",
         }
     }
+}
+
+/// Human-span for a turn duration: "74m", "1h 23m", "8s" — minutes and
+/// seconds, one space, no sub-second noise.
+fn span(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    format!("{}h {:02}m", mins / 60, mins % 60)
 }
 
 /// Render one assistant row into (kind, body, usage) sections. Empty when the
@@ -383,10 +411,26 @@ pub fn render_chunk(
     cwd: &str,
     enabled: &HashSet<String>,
 ) -> Vec<Outbound> {
-    // sections across all lines of the chunk, in transcript order
+    // sections across all lines of the chunk, in transcript order; a
+    // turn_duration row closes the turn into one small done note
     let mut secs: Vec<(Kind, String, Usage)> = Vec::new();
     for line in chunk.lines() {
         if let Some(row) = parse_row(line) {
+            if let Row::System { subtype } = &row
+                && subtype.as_deref() == Some("turn_duration")
+                && enabled.contains("turn_done")
+            {
+                let d = serde_json::from_str::<TurnDuration>(line)
+                    .ok()
+                    .and_then(|t| t.duration_ms)
+                    .unwrap_or(0);
+                secs.push((
+                    Kind::TurnDone,
+                    format!("Turn done · {}", span(d)),
+                    Usage::default(),
+                ));
+                continue;
+            }
             secs.extend(sections(&row, enabled));
         }
     }
@@ -437,7 +481,7 @@ mod tests {
     }
 
     fn all() -> HashSet<String> {
-        ["thinking", "text", "tool_use"]
+        ["thinking", "text", "tool_use", "turn_done"]
             .into_iter()
             .map(str::to_string)
             .collect()
@@ -481,6 +525,48 @@ mod tests {
         assert_eq!(out[1].body, "hello");
         assert_eq!(out[0].footer, "💭");
         assert_eq!(out[1].footer, "⏳");
+    }
+
+    #[test]
+    fn turn_duration_row_becomes_a_done_note() {
+        let chunk = concat!(
+            r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"done work"}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"turn_duration","durationMs":4440000}"#,
+            "\n",
+        );
+        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind, Kind::Text);
+        assert_eq!(out[1].kind, Kind::TurnDone);
+        assert_eq!(out[1].body, "Turn done · 1h 14m");
+        assert_eq!(out[1].footer, "✅");
+        // the category gates it: without turn_done in the whitelist, nothing
+        let mut enabled = all();
+        enabled.remove("turn_done");
+        assert_eq!(
+            render_chunk(&chunk, &cfg(), &target(), "", &enabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn other_system_subtypes_stay_ignored() {
+        let chunk = concat!(
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            "\n",
+            r#"{"type":"system","message":"something else"}"#, // no subtype at all
+            "\n",
+        );
+        assert!(render_chunk(&chunk, &cfg(), &target(), "", &all()).is_empty());
+    }
+
+    #[test]
+    fn span_formats_minutes_and_hours() {
+        assert_eq!(span(8_000), "8s");
+        assert_eq!(span(44 * 60 * 1000), "44m");
+        assert_eq!(span((1 * 60 + 23) * 60 * 1000), "1h 23m");
+        assert_eq!(span(0), "0s");
     }
 
     #[test]

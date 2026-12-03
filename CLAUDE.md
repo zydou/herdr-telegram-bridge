@@ -28,7 +28,7 @@
   | `lock.rs`     | `File::try_lock` flock 单例 + pid 读写；`stop_cli` 以**锁释放为唯一判据**（kill 后轮询 try_lock，10s 超时报拒绝） |
   | `spawn.rs`    | `ensure`：`current_exe` spawn 守护进程，stderr append 接管到 `<state>/log.jsonl`（接管前超 10MB truncate） |
   | `tailer.rs`   | 内存游标 `HashMap<PathBuf, u64>`：EOF 起、完整行、`min(offset,size)` **写回**（截断自愈）；scan 即 stat——每轮对每个文件一次 metadata，只有真变大的才打开 |
-  | `render.rs`   | Row/Block serde 建模 + 分类/合并/截断 → `Vec<Outbound>`；`Target{session,title,folder}`/`Usage`/`Kind` 定义处；`chunk_meta` 从行里抽 title（ai-title/agent-name）与 cwd、`backscan_title` 在 EOF 游标后一次性回收标题 |
+  | `render.rs`   | Row/Block serde 建模 + 分类/合并/截断 → `Vec<Outbound>`；`Target{session,title,folder}`/`Usage`/`Kind` 定义处；`turn_duration` 行 → `turn_done` 类别（✅ 完成信号）；`chunk_meta` 从行里抽 title（ai-title/agent-name）与 cwd、`backscan_title` 在 EOF 游标后一次性回收标题 |
   | `footer.rs`   | footer 模板渲染：零值藏段（label 只在本段字面里找，不碰已发射文本）、token K 化、空行消失、【】清空 |
   | `telegram.rs` | ureq POST + 重试分类 + redact + `send_text`/`send_rich`/`split_text`；`classify()` 泛型注入 transport 与 sleep 供测试 |
   | `feed.rs`     | 守护进程主循环：门禁 → 扫 `~/.claude/projects/*/*.jsonl` → tail/meta/render → 按 session 分桶 `thread::scope` 并发发送；rich 失败降级 plain |
@@ -61,7 +61,7 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 会话的元数据也从行里来：`ai-title`/`agent-name` 行带会话标题（Claude Code 反复写，取最新），每条内容行带 `cwd`，user 行的字符串 content 是用户输入（标题回退的素材）。标题回退链：ai-title/agent-name → 最新用户输入前 30 字符（`fallback_title`，空白压平、按字符截断；无头会话永不写标题行，靠这级命名）→ `backscan_title` 尾部回扫（同样两级）→ 空串。`chunk_meta` 逐行提取三样；user 行要跳过 `isMeta`/`isCompactSummary` 注入与系统占位前缀（`user_noise`：`<command-`、`<bash-input>`、`[Image:`、`[Request interrupted` 等，全是 Claude Code 自己的包装行）；EOF 挂载时已写在游标之后的标题由 `backscan_title` 一次性回扫尾部 2MB 找回（**惰性**：只在文件第一次真正产出内容时才扫，死文件永不付费；空结果也记下，防止每块都重扫）。**footer 不回退 session UUID**：title 为空时 `【】` 整对消失，消息由 folder 行标注。
 
-**serde 把 transcript 过滤规则编码成类型保证**：`#[serde(tag = "type")] enum Row` 只认顶层 `"type": "assistant"`——`api-request-blob`（Claude Code 为校验 prompt cache 而哈希的整轮请求，把 thinking/text/tool_use 原样重放在 role "assistant" 下且无 timestamp/usage/uuid）落入 `#[serde(other)] Ignored`，重放防御不依赖运行时检查；`enum Block` 同理吃掉 tool_result（永不发送）。**注意 serde tag 匹配区分大小写**：变体必须 `rename` 成小写 `"assistant"`，且 `#[serde(tag="type")]` 属性本身别漏写——漏了就退化成外部标签表示，整行解析失败返回 None（测试全空，症状是「什么都没推」）。每条 thinking/text 独立成条（thinking 截断 RICH-500），tool_use → 名字+JSON 围栏（参数全文、缩进排版、preserve_order 保序，超长由发送端 `split_text` 分条，绝不静默截断）且相邻合并至 RICH-300。 `AskUserQuestion` / `ExitPlanMode` 没有 特例——它们作为普通 tool_use 流出去。
+**serde 把 transcript 过滤规则编码成类型保证**：`#[serde(tag = "type")] enum Row` 只认顶层 `"type": "assistant"` 与 `"type": "system"`——`api-request-blob`（Claude Code 为校验 prompt cache 而哈希的整轮请求，把 thinking/text/tool_use 原样重放在 role "assistant" 下且无 timestamp/usage/uuid）落入 `#[serde(other)] Ignored`，重放防御不依赖运行时检查；`enum Block` 同理吃掉 tool_result（永不发送）。**注意 serde tag 匹配区分大小写**：变体必须 `rename` 成小写 `"assistant"`，且 `#[serde(tag="type")]` 属性本身别漏写——漏了就退化成外部标签表示，整行解析失败返回 None（测试全空，症状是「什么都没推」）。每条 thinking/text 独立成条（thinking 截断 RICH-500），tool_use → 名字+JSON 围栏（参数全文、缩进排版、preserve_order 保序，超长由发送端 `split_text` 分条，绝不静默截断）且相邻合并至 RICH-300。 `AskUserQuestion` / `ExitPlanMode` 没有 特例——它们作为普通 tool_use 流出去。`system/turn_duration` 行是 Claude Code 的**本轮完成信号**（每轮一条、紧跟本轮最后一条 assistant 输出；AskUserQuestion 等回答时不写）——`turn_done` 类别（✅，`Turn done · 1h 14m`）就是它；其余 system 子类型（compact_boundary 等）被 subtype 门挡进 Ignored。⚠️ 已知盲区（ovis 的调研佐证）：2.1.326 在 in-process teammate 运行期间、detached tool call 等结果期间不写 turn_duration——那些轮次没有 ✅，不误报、只是静默缺一条。
 
 每条消息 rich 先发（`{body}\n\n<footer>{footer 换行→<br/>}</footer>`），被拒降级 plain（`{body}\n\n{footer}`）——**这是唯一安全的重试**（Telegram 可能已受理 rich）。
 
@@ -99,7 +99,7 @@ herdr plugin logs --plugin htb             # herdr 侧命令执行日志（不�
 cp config.example.toml "$(herdr plugin config-dir htb)/config.toml"
 ```
 
-样例注释了全部键；开发最相关：`relay_url` / `relay_key` / `chat_id`（**-100 开头的负整数**，超级群 id）/ `topic_id`（**正整数**，本机消息落在哪个话题）/ `agent_details`（推什么，空=不推）/ `footer_format`（可含 token 用量占位符）/ `device`（**必填**，每机唯一）/ `proxy`（HTTP 或 SOCKS5 代理 URL，空串=直连）。`chat_id`/`topic_id` 宽松读取（TOML 整数或能解析的字符串，`required_i64`）但**形状硬校验**：不合即 `Config::load` 返回 Err、daemon 记日志退出——它们是用户手打的 id，静默吞掉一个坏值就是让 feed 无声死亡（字符串 topic_id 曾静默折叠成 0，`htb status` 全绿却一条不推）；其余键原生 TOML 类型、缺失走 DEFAULTS。配置每轮现读，改完无需重启。
+样例注释了全部键；开发最相关：`relay_url` / `relay_key` / `chat_id`（**-100 开头的负整数**，超级群 id）/ `topic_id`（**正整数**，本机消息落在哪个话题）/ `agent_details`（推什么：thinking/text/tool_use/turn_done，空=不推）/ `footer_format`（可含 token 用量占位符）/ `device`（**必填**，每机唯一）/ `proxy`（HTTP 或 SOCKS5 代理 URL，空串=直连）。`chat_id`/`topic_id` 宽松读取（TOML 整数或能解析的字符串，`required_i64`）但**形状硬校验**：不合即 `Config::load` 返回 Err、daemon 记日志退出——它们是用户手打的 id，静默吞掉一个坏值就是让 feed 无声死亡（字符串 topic_id 曾静默折叠成 0，`htb status` 全绿却一条不推）；其余键原生 TOML 类型、缺失走 DEFAULTS。配置每轮现读，改完无需重启。
 
 ## 状态文件
 

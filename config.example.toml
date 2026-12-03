@@ -42,10 +42,14 @@ topic_id = 3
 
 # --- the stream ----------------------------------------------------------------
 
-# Which transcript details to push, from: "thinking", "text", "tool_use". Every
-# thinking and every text block becomes its own Telegram message (💭 / ⏳ headers);
-# consecutive tool calls share one (🔧). Tool results are never sent. Empty
-# array or omitted = nothing is streamed.
+# Which transcript details to push, from: "thinking", "text", "tool_use",
+# "turn_done". Every thinking and every text block becomes its own Telegram
+# message (💭 / ⏳ headers); consecutive tool calls share one (🔧);
+# "turn_done" sends one small note (✅ · the turn's duration) when Claude Code
+# writes the turn_duration row that closes a turn — the "it finished" signal,
+# since a streamed ⏳ says what kind of message it is, not that the turn is
+# over. Tool results are never sent. Empty array or omitted = nothing is
+# streamed.
 # agent_details = ["thinking", "text"]
 agent_details = ["thinking", "text", "tool_use"]
 
