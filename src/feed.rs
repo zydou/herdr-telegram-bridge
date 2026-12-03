@@ -1,9 +1,9 @@
 //! The daemon's single-threaded feed loop.
 //!
-//! One cycle every POLL_SECONDS: re-read the config, then walk every session
-//! jsonl under ~/.claude/projects — each file costs one stat through the
-//! tailer's cursor, and the handful actually being written yield their new
-//! lines, which render into messages and go to one worker thread per session
+//! One cycle every POLL_SECONDS: walk every session jsonl under
+//! ~/.claude/projects — each file costs one stat through the tailer's
+//! cursor, and the handful actually being written yield their new lines,
+//! which render into messages and go to one worker thread per session
 //! — ordered within a session (Telegram arrival order is the reading order),
 //! parallel across sessions (each message's round trip is a few hundred
 //! milliseconds, so a single serial sender would overrun the sweep period
@@ -18,14 +18,15 @@
 //!
 //! The cadence costs no disk: cursors live in memory, there is no state
 //! file, and the only recurring writes are the per-message send logs — the
-//! config re-read and the tail passes are page-cache reads.
+//! tail passes are page-cache reads. The config is read once at startup, so
+//! a config change takes effect after `htb restart`, and a config that
+//! fails to load is a startup failure (log + exit), not a state to idle in
+//! — from `htb status` an idle daemon is indistinguishable from a working
+//! one.
 //!
 //! There is no signal handler: SIGTERM kills the process, the kernel releases
 //! the flock, and the in-memory cursors die with it — a restart re-attaches at
 //! EOF by design. Waiting one sweep for that handover is the accepted cost.
-//! The one voluntary exit is a config that fails to load: a typo'd id is an
-//! operator error to surface loudly (log + exit), not a state to sit in —
-//! from `htb status` an idle daemon is indistinguishable from a working one.
 
 use crate::config::{self, Config};
 use crate::lock;
@@ -42,6 +43,10 @@ use std::time::{Duration, Instant};
 const POLL_SECONDS: Duration = Duration::from_secs(1);
 
 struct Feed {
+    /// Loaded once at startup; a change takes effect after `htb restart`.
+    cfg: Config,
+    /// The enabled agent_details categories, pre-collected from the config.
+    enabled: HashSet<String>,
     tails: Tails,
     /// The latest label per session file: the ai-title/agent-name row when
     /// the transcript has one, else the newest typed prompt's leading chars.
@@ -60,12 +65,21 @@ pub fn run_daemon(state: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let cfg = match Config::load(&config::config_dir()) {
+        Ok(c) => c,
+        Err(e) => {
+            logging::log("config error", &[("error", &e)]);
+            return ExitCode::FAILURE;
+        }
+    };
     logging::log(
         "daemon started",
         &[("pid", &std::process::id().to_string())],
     );
 
     let mut feed = Feed {
+        enabled: cfg.agent_details.iter().cloned().collect(),
+        cfg,
         tails: Tails::default(),
         titles: HashMap::new(),
         home: std::env::var_os("HOME")
@@ -84,21 +98,15 @@ pub fn run_daemon(state: &Path) -> ExitCode {
 }
 
 impl Feed {
-    /// One cycle; Some(how long to sleep). None is fatal: the config itself
-    /// failed to load, and the daemon exits rather than idling on it.
+    /// One cycle; Some(how long to sleep). None is fatal — only the send
+    /// path can ask for it now (the config was settled at startup).
     fn cycle(&mut self) -> Option<Duration> {
-        let cfg = match Config::load(&config::config_dir()) {
-            Ok(c) => c,
-            Err(e) => {
-                logging::log("config error", &[("error", &e)]);
-                return None;
-            }
-        };
-        if !cfg.usable() {
+        if !self.cfg.usable() {
             return Some(POLL_SECONDS);
         }
+        let cfg = &self.cfg;
+        let enabled = &self.enabled;
 
-        let enabled: HashSet<String> = cfg.agent_details.iter().cloned().collect();
         let home = self.home.to_string_lossy().into_owned();
         let projects = self.home.join(".claude").join("projects");
         let mut by_session: HashMap<String, Vec<Outbound>> = HashMap::new();
@@ -147,7 +155,7 @@ impl Feed {
                     title,
                     folder: render::shorten_home(&cwd, &home),
                 };
-                let msgs = render::render_chunk(&chunk, &cfg, &target, &cwd, &enabled);
+                let msgs = render::render_chunk(&chunk, cfg, &target, &cwd, enabled);
                 by_session.entry(session).or_default().extend(msgs);
             }
         }

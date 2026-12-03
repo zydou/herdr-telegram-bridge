@@ -53,7 +53,7 @@ cargo build --release
 
 ## 架构速览
 
-单线程采集循环（1s 一轮）：现读配置 → 扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat，被写的才打开读增量）→ 抽取标题/cwd → 渲染成消息 → 按 session 分组 `thread::scope` 并行发送（组内串行保序，组间并行）。**本机所有 Claude Code 会话都进流**（不限于 herdr pane），不调用 herdr CLI；标题/cwd 取自行内的 `ai-title`/`agent-name`/`cwd` 字段。游标全在内存、每轮零磁盘写，重启从 EOF 起绝不回放。守护进程持 flock 单例，`stop` 以锁释放为唯一成功判据。零全局状态文件、零信号 handler——SIGTERM 直接杀死进程，内核释放锁。
+单线程采集循环（1s 一轮）：扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat，被写的才打开读增量）→ 抽取标题/cwd → 渲染成消息 → 按 session 分组 `thread::scope` 并行发送（组内串行保序，组间并行）。**本机所有 Claude Code 会话都进流**（不限于 herdr pane），不调用 herdr CLI；标题/cwd 取自行内的 `ai-title`/`agent-name`/`cwd` 字段。游标全在内存、每轮零磁盘写（配置只在启动时读一次，改后 `htb restart` 生效），重启从 EOF 起绝不回放。守护进程持 flock 单例，`stop` 以锁释放为唯一成功判据。零全局状态文件、零信号 handler——SIGTERM 直接杀死进程，内核释放锁。
 
 模块（导入方向无环）：
 

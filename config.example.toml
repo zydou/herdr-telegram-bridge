@@ -1,6 +1,6 @@
 # htb 配置。复制到插件配置目录（不入库）：
 #   cp config.example.toml "$(herdr plugin config-dir htb)/config.toml"
-# 改完无需重启——守护进程每轮现读。
+# 改完 htb restart 生效——守护进程只在启动时读一次。
 
 # The id of your group chat: a negative integer starting with -100 (Telegram's
 # supergroup form). All devices share ONE supergroup with Topics enabled, and

@@ -23,7 +23,7 @@
   | 模块          | 职责 |
   | ------------- | ---- |
   | `main.rs`     | CLI 分发：daemon/ensure/stop/restart/status/test（手写 match，argparse 也不引入） |
-  | `config.rs`   | env/XDG 目录解析、TOML 现读（**`toml::Table` 才是文档解析——`Value::from_str` 解析的是单个值**）、DEFAULTS 合并、`usable()` 门禁；`device` 必填 |
+  | `config.rs`   | env/XDG 目录解析、TOML 解析（**`toml::Table` 才是文档解析——`Value::from_str` 解析的是单个值**）、DEFAULTS 合并、`usable()` 门禁；`device` 必填 |
   | `logging.rs`  | JSONL 行 → stderr + flush；RFC3339 毫秒时间戳手写（Hinnant civil 算法），无 time 依赖 |
   | `lock.rs`     | `File::try_lock` flock 单例 + pid 读写；`stop_cli` 以**锁释放为唯一判据**（kill 后轮询 try_lock，10s 超时报拒绝） |
   | `spawn.rs`    | `ensure`：`current_exe` spawn 守护进程，stderr append 接管到 `<state>/log.jsonl`（接管前超 10MB truncate） |
@@ -67,7 +67,7 @@ POST /d/<device>/bot<RELAY_KEY>/<method>   # 设备出站，白名单转发 Tele
 
 ### 守护进程主循环（feed.rs）
 
-单线程采集循环，每 1s 一轮（`POLL_SECONDS`）——每轮现读配置 → 扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat 走 inode 缓存，762 个文件现存量下 ~0.1% 单核；真被写的才打开读增量）→ `chunk_meta` 抽标题/cwd → render → 按 **session** 分桶 `thread::scope` 并发发送（**组内串行保序**=Telegram 到达顺序即阅读顺序，**组间并行**=一条慢 lane 不拖垮别的会话——每条消息 RTT 几百毫秒，串行发送在多个活跃会话下会超周期；sleep `saturating_sub` 归零即下轮立即开跑，1s 是节奏下限不是死线）。1s 节奏**零磁盘写**：游标全在内存、无状态文件，唯一持续写是发送日志（内容驱动）；scan/增量读全页缓存。相邻 tool_use 合并窗口=1 个周期，1s 下工具密集回合的独立消息数比 5s 时多。配置分两级：**load 失败（文件读不了、TOML 语法坏、chat_id/topic_id 形状不合）记日志后 daemon 直接退出**——输错配置是操作者错误，空转的 daemon 在 `htb status` 里和正常工作的一模一样；缺 relay 或 `agent_details` 为空只是「没配好/没人订阅」，按普通节奏空转。没有探活请求：每个发送都现读配置独立成调用，中继宕机时只有真实待发消息才产生重试。
+单线程采集循环，每 1s 一轮（`POLL_SECONDS`）——扫 `~/.claude/projects/*/*.jsonl`（每文件一次 stat 走 inode 缓存，762 个文件现存量下 ~0.1% 单核；真被写的才打开读增量）→ `chunk_meta` 抽标题/cwd → render → 按 **session** 分桶 `thread::scope` 并发发送（**组内串行保序**=Telegram 到达顺序即阅读顺序，**组间并行**=一条慢 lane 不拖垮别的会话——每条消息 RTT 几百毫秒，串行发送在多个活跃会话下会超周期；sleep `saturating_sub` 归零即下轮立即开跑，1s 是节奏下限不是死线）。1s 节奏**零磁盘写**：游标全在内存、无状态文件，唯一持续写是发送日志（内容驱动）；scan/增量读全页缓存。相邻 tool_use 合并窗口=1 个周期，1s 下工具密集回合的独立消息数比 5s 时多。**配置只在启动时读一次**（`run_daemon` 里 load，`Feed` 持有；改配置后 `htb restart` 生效）——轮询循环里没有任何配置磁盘 IO。**load 失败（文件读不了、TOML 语法坏、chat_id/topic_id 形状不合）记日志后 daemon 直接退出**——输错配置是操作者错误，空转的 daemon 在 `htb status` 里和正常工作的一模一样；缺 relay 或 `agent_details` 为空只是「没配好/没人订阅」，按普通节奏空转。没有探活请求：中继宕机时只有真实待发消息才产生重试。
 
 ### 发送（telegram.rs）
 
@@ -99,7 +99,7 @@ herdr plugin logs --plugin htb             # herdr 侧命令执行日志（不�
 cp config.example.toml "$(herdr plugin config-dir htb)/config.toml"
 ```
 
-样例注释了全部键；开发最相关：`relay_url` / `relay_key` / `chat_id`（**-100 开头的负整数**，超级群 id）/ `topic_id`（**正整数**，本机消息落在哪个话题）/ `agent_details`（推什么：thinking/text/tool_use/turn_done，空=不推）/ `footer_format`（可含 token 用量占位符）/ `device`（**必填**，每机唯一）/ `proxy`（HTTP 或 SOCKS5 代理 URL，空串=直连）。`chat_id`/`topic_id` 宽松读取（TOML 整数或能解析的字符串，`required_i64`）但**形状硬校验**：不合即 `Config::load` 返回 Err、daemon 记日志退出——它们是用户手打的 id，静默吞掉一个坏值就是让 feed 无声死亡（字符串 topic_id 曾静默折叠成 0，`htb status` 全绿却一条不推）；其余键原生 TOML 类型、缺失走 DEFAULTS。配置每轮现读，改完无需重启。
+样例注释了全部键；开发最相关：`relay_url` / `relay_key` / `chat_id`（**-100 开头的负整数**，超级群 id）/ `topic_id`（**正整数**，本机消息落在哪个话题）/ `agent_details`（推什么：thinking/text/tool_use/turn_done，空=不推）/ `footer_format`（可含 token 用量占位符）/ `device`（**必填**，每机唯一）/ `proxy`（HTTP 或 SOCKS5 代理 URL，空串=直连）。`chat_id`/`topic_id` 宽松读取（TOML 整数或能解析的字符串，`required_i64`）但**形状硬校验**：不合即 `Config::load` 返回 Err、daemon 记日志退出——它们是用户手打的 id，静默吞掉一个坏值就是让 feed 无声死亡（字符串 topic_id 曾静默折叠成 0，`htb status` 全绿却一条不推）；其余键原生 TOML 类型、缺失走 DEFAULTS。配置只在启动时读一次，改完 `htb restart` 生效。
 
 ## 状态文件
 

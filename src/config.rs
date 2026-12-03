@@ -2,8 +2,8 @@
 //!
 //! herdr injects HERDR_PLUGIN_{STATE,CONFIG}_DIR for hooks; outside herdr a bare
 //! `htb` falls back to the same XDG layout herdr itself would use, keyed by the
-//! plugin id `htb`. The config file is re-read every cycle of the daemon, so a
-//! key rotation or topic change takes effect without a restart. Most keys are
+//! plugin id `htb`. The config file is read once at daemon startup — a change
+//! takes effect after `htb restart`. Most keys are
 //! extracted leniently and default when unmentioned — except the ones a typo
 //! would silently break: `device` is required, and `chat_id`/`topic_id` are
 //! shape-validated (supergroup id / positive topic) with a hard error naming
@@ -91,7 +91,7 @@ fn required_i64(v: &toml::Table, key: &str) -> Result<i64, String> {
 }
 
 impl Config {
-    /// Parse config.toml over the defaults; re-read every daemon cycle.
+    /// Parse config.toml over the defaults; read once at daemon startup.
     pub fn load(dir: &Path) -> Result<Config, String> {
         let path = dir.join("config.toml");
         let raw = fs::read_to_string(&path)
