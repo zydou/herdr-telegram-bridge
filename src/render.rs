@@ -535,7 +535,7 @@ mod tests {
             r#"{"type":"system","subtype":"turn_duration","durationMs":4440000}"#,
             "\n",
         );
-        let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
+        let out = render_chunk(chunk, &cfg(), &target(), "", &all());
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].kind, Kind::Text);
         assert_eq!(out[1].kind, Kind::TurnDone);
@@ -545,7 +545,7 @@ mod tests {
         let mut enabled = all();
         enabled.remove("turn_done");
         assert_eq!(
-            render_chunk(&chunk, &cfg(), &target(), "", &enabled).len(),
+            render_chunk(chunk, &cfg(), &target(), "", &enabled).len(),
             1
         );
     }
@@ -558,14 +558,14 @@ mod tests {
             r#"{"type":"system","message":"something else"}"#, // no subtype at all
             "\n",
         );
-        assert!(render_chunk(&chunk, &cfg(), &target(), "", &all()).is_empty());
+        assert!(render_chunk(chunk, &cfg(), &target(), "", &all()).is_empty());
     }
 
     #[test]
     fn span_formats_minutes_and_hours() {
         assert_eq!(span(8_000), "8s");
         assert_eq!(span(44 * 60 * 1000), "44m");
-        assert_eq!(span((1 * 60 + 23) * 60 * 1000), "1h 23m");
+        assert_eq!(span((60 + 23) * 60 * 1000), "1h 23m");
         assert_eq!(span(0), "0s");
     }
 
