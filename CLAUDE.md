@@ -4,13 +4,11 @@
 
 ## 架构
 
-一个把**本机全部 Claude Code 会话**流到 Telegram 的守护进程——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道；没有任何 Telegram → 本机的通路：bot 对手机而言是一个只发不收的账号。守护进程直接扫 `~/.claude/projects/*/*.jsonl`，**不调用 herdr CLI**——在被写的 transcript 就是活会话，文件本身就是 pane 列表；herdr 的角色只剩一个：作为插件宿主，`[[startup]]` 钩子拉起守护进程、菜单动作转发子命令。完成就是流里最后一条 text，卡住就是流里最后一条 AskUserQuestion / ExitPlanMode 工具调用。
+一个把**本机全部 Claude Code 会话**流到 Telegram 的守护进程——**单向只读**：transcript 是唯一数据源，Telegram 只是纯输出频道；没有任何 Telegram → 本机的通路：bot 对手机而言是一个只发不收的账号。守护进程直接扫 `~/.claude/projects/*/*.jsonl`，**不调用 herdr CLI**——在被写的 transcript 就是活会话，文件本身就是 pane 列表；herdr 的角色只剩一个：`[[startup]]` 钩子在 herdr 启动时拉起守护进程，仅此而已——没有菜单动作、没有事件钩子、没有任何运行期交互。完成就是流里最后一条 text，卡住就是流里最后一条 AskUserQuestion / ExitPlanMode 工具调用。
 
 插件本体是一个 Rust 单文件二进制 `htb`（`cargo build --release` 后用户放 PATH，无 `[[build]]` 段），加一个中继 Worker：
 
-- **`herdr-plugin.toml`** —— 清单，声明钩子与动作；钩子全部经 PATH 上的 `htb <子命令>` 拉起：
-  - `[[startup]]` 在 herdr 启动时跑一次 `ensure`（拉起守护进程）
-  - `[[actions]]` 注册 `test` / `status` / `restart` 菜单动作
+- **`herdr-plugin.toml`** —— 清单，只有一段：`[[startup]]` 在 herdr 启动时经 PATH 上的 `htb ensure` 拉起守护进程。没有 `[[actions]]`——herdr 只负责开机拉起，不管理、不通知、无运行期交互。
 
 - **`Cargo.toml`** —— 依赖四族：`ureq 3`（rustls、blocking；`json` 与 `socks-proxy` 两个 feature 必须显式开——默认只有 rustls+gzip）、`serde`/`serde_json`（`preserve_order` 保对象键原序，tool 参数按原序显示）、`toml`；dev 只有 tempfile。无 tokio、无 libc、无 signal-hook、无 clap。
 
@@ -81,9 +79,6 @@ cargo test                        # 66 单测 + 2 子进程集成测试
 cargo clippy --all-targets        # 零警告
 
 htb ensure|daemon|stop|restart|status|test|version
-
-herdr plugin action invoke htb.test        # 经 herdr 的同一批入口（仅菜单转发，守护进程不调 herdr）
-herdr plugin logs --plugin htb             # herdr 侧命令执行日志（不是 log.jsonl）
 ```
 
 调试：
