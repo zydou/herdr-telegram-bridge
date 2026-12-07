@@ -15,9 +15,9 @@
 //! runs, `claude -p`); `backscan_title` recovers both from behind the EOF
 //! cursor when a file starts streaming.
 //!
-//! Each thinking and each text block becomes its own message; adjacent
-//! tool_use blocks merge into one until the join would outgrow a rich
-//! message. Oversized bodies are split, never silently clipped.
+//! Every thinking, text and tool_use block becomes its own message —
+//! nothing is merged, each transcript event its own line in the stream.
+//! Oversized bodies are split, never silently clipped.
 
 use crate::config::Config;
 use crate::footer;
@@ -32,7 +32,8 @@ pub const RICH_CHARS: usize = 32000;
 /// The per-block detail cap — generous enough for the longest thinking blocks
 /// Claude Code actually writes, while leaving room for the footer.
 pub const DETAIL_BLOCK_CHARS: usize = RICH_CHARS - 500;
-/// Bundles are joined under this; splitting happens with the same slack.
+/// The split budget for oversized bodies — the same slack rich messages
+/// keep for the footer.
 const JOIN_CHARS: usize = RICH_CHARS - 300;
 /// How far back a one-time title scan may reach. ai-title rows repeat
 /// constantly (a live session writes one per turn or so), so the newest is
@@ -402,7 +403,7 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// Render a chunk of new jsonl lines into finished messages: sections across
-/// lines, adjacent tool_use sections merged into one bundle, then split to
+/// lines, each its own message (no merging), oversized bodies split to
 /// message-size pieces, each carrying its own footer.
 pub fn render_chunk(
     chunk: &str,
@@ -435,24 +436,11 @@ pub fn render_chunk(
         }
     }
 
-    // fold adjacent tool_use sections into bundles
-    let mut bundles: Vec<(Kind, String, Usage)> = Vec::new();
-    for (kind, body, usage) in secs {
-        match bundles.last_mut() {
-            Some((Kind::ToolUse, acc, last_usage))
-                if kind == Kind::ToolUse
-                    && acc.chars().count() + 2 + body.chars().count() <= JOIN_CHARS =>
-            {
-                acc.push_str("\n\n");
-                acc.push_str(&body);
-                *last_usage = usage; // a merged tool bundle reports its newest entry
-            }
-            _ => bundles.push((kind, body, usage)),
-        }
-    }
-
+    // no merging: every section is its own message. A tool-dense turn
+    // arrives as one message per tool call — each event its own line in
+    // the stream, which is what a phone reads best.
     let mut out = Vec::new();
-    for (kind, body, usage) in bundles {
+    for (kind, body, usage) in secs {
         let footer = footer::render(cfg, target, kind.emoji(), cwd, Some(&usage));
         for part in crate::telegram::split_text(&body, JOIN_CHARS) {
             out.push(Outbound {
@@ -595,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_tool_uses_share_one_message() {
+    fn adjacent_tool_uses_each_get_their_own_message() {
         let chunk = format!(
             "{}\n{}\n",
             assistant_row(
@@ -608,12 +596,13 @@ mod tests {
             ),
         );
         let out = render_chunk(&chunk, &cfg(), &target(), "", &all());
-        assert_eq!(out.len(), 1);
-        assert!(out[0].body.contains("Bash") && out[0].body.contains("Read"));
+        assert_eq!(out.len(), 2);
+        assert!(out[0].body.contains("Bash"));
+        assert!(out[1].body.contains("Read"));
     }
 
     #[test]
-    fn oversized_tool_bundle_splits_rather_than_clips() {
+    fn oversized_tool_body_splits_rather_than_clips() {
         // over JOIN_CHARS (31700): the bundle must split, not clip
         let long = "y".repeat(40_000);
         let chunk = assistant_row(

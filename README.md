@@ -6,7 +6,7 @@ htb 是一个单文件 Rust 二进制：`cargo build --release` 后把 `target/r
 
 ## 它推送什么
 
-把 transcript 当日志 tail：每条 thinking、每条 text 各自成一条消息（💭 / ⏳），相邻 tool_use 合并成一条（🔧，参数全量不截断），tool_result 永不发送。`AskUserQuestion` / `ExitPlanMode` 作为普通 tool_use 流出去——这正是「agent 卡住等输入」在流里的可见形态。每条消息以 footer 收尾（标题、设备、目录、token 用量），模板可配。
+把 transcript 当日志 tail：每条 thinking、每条 text 各自成一条消息（💭 / ⏳），每条 tool_use 各自一条消息（🔧，参数全量不截断），tool_result 永不发送。`AskUserQuestion` / `ExitPlanMode` 作为普通 tool_use 流出去——这正是「agent 卡住等输入」在流里的可见形态。每条消息以 footer 收尾（标题、设备、目录、token 用量），模板可配。
 
 多台设备共用一个 bot token：所有出站 Telegram 调用经过 [herdr-relay](relay/README.md) Cloudflare Worker（纯出站代理，白名单转发），bot token 只存在 Worker 的 secrets 里。
 
