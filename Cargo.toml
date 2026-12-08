@@ -1,6 +1,6 @@
 [package]
 name = "htb"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2024"
 # 1.89 = std::fs::File::try_lock
 rust-version = "1.89"
